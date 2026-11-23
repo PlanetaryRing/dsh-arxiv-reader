@@ -1,0 +1,27 @@
+# Installed dependencies and local package-manager caches
+node_modules/
+.npm/
+.npm-test-cache/
+.pnpm-store/
+
+# Local credentials and environment configuration
+.env
+.env.*
+!.env.example
+.credentials.yaml
+.credentials.yml
+.dsh/
+
+# Reader and test caches
+.dsh-arxiv-reader/
+.arxiv-media-test-*/
+.reader-clear-test-*/
+coverage/
+
+# Packaged releases and logs
+*.tgz
+*.log
+
+# Operating system files
+.DS_Store
+Thumbs.db
