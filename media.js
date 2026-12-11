@@ -9,10 +9,17 @@ export const TTS_LANGUAGES = Object.freeze(['zh', 'yue', 'en', 'ja', 'ko', 'ms',
 export const TTS_MAX_SEGMENT_CHARS = 10_000;
 export const DEFAULT_TTS_SEGMENT_CHARS = 2_000;
 export const DEFAULT_AUDIO_CACHE_BYTES = 512 * 1024 * 1024;
+export const DEFAULT_TRANSLATION_CACHE_BYTES = 64 * 1024 * 1024;
+export const DEFAULT_PAPER_CACHE_BYTES = 256 * 1024 * 1024;
 const DEFAULT_AUDIO_FILE_BYTES = 64 * 1024 * 1024;
+const DEFAULT_PAPER_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_MODEL_BYTES = 1024 * 1024;
-const CACHE_KINDS = new Set(['translation', 'script', 'audio']);
-const ENTRY_NAME = /^[0-9a-f]{64}\.bin$/;
+const CACHE_KINDS = new Set(['translation', 'script', 'audio', 'paper']);
+// A translation may be stored grouped by paper (`<groupHash16>-<keyHash64>.bin`)
+// or ungrouped for the legacy per-fragment layout.
+const ENTRY_NAME = /^(?:[0-9a-f]{16}-)?[0-9a-f]{64}\.bin$/;
+const GROUP_PREFIX = /^[0-9a-f]{16}-/u;
+export const TRANSLATION_CACHE_MATCHES = Object.freeze(['strict', 'prompt', 'language']);
 const TAG_PATTERN = /\[\[\[[^\r\n\]]{1,200}\]\]\]|\[\[[^\r\n\]]{1,200}\]\]|\{\{[^\r\n}]{1,200}\}\}|⟦[^⟧\r\n]{1,200}⟧|__ARXIV_[A-Z0-9_]+__|\[\d+(?:[ \t]*(?:[,;–-])[ \t]*\d+)*\]/gu;
 const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u;
 const utf8 = new TextDecoder('utf-8', { fatal: true });
@@ -87,7 +94,9 @@ const noBlock = fsConstants.O_NONBLOCK || 0;
 
 /** Workspace-scoped cache. Keys are JSON identities; cached values are returned as Buffers. */
 export function createMediaCache({ workspaceRoot, cacheRoot = '.dsh-arxiv-reader', audioMaxBytes = DEFAULT_AUDIO_CACHE_BYTES,
-  audioFileMaxBytes = DEFAULT_AUDIO_FILE_BYTES, textMaxBytes = MAX_MODEL_BYTES } = {}) {
+  audioFileMaxBytes = DEFAULT_AUDIO_FILE_BYTES, textMaxBytes = MAX_MODEL_BYTES,
+  translationMaxBytes = DEFAULT_TRANSLATION_CACHE_BYTES, translationMaxAgeMs = 0,
+  paperMaxBytes = DEFAULT_PAPER_CACHE_BYTES, paperFileMaxBytes = DEFAULT_PAPER_FILE_BYTES } = {}) {
   if (typeof workspaceRoot !== 'string' || !path.isAbsolute(workspaceRoot)) throw new TypeError('An absolute workspaceRoot is required.');
   if (typeof cacheRoot !== 'string' || !cacheRoot) throw new TypeError('Invalid cacheRoot.');
   const workspace = path.resolve(workspaceRoot);
@@ -102,16 +111,37 @@ export function createMediaCache({ workspaceRoot, cacheRoot = '.dsh-arxiv-reader
   integer(audioMaxBytes, 'audioMaxBytes', 0);
   integer(audioFileMaxBytes, 'audioFileMaxBytes', 44, 0xffffffff);
   integer(textMaxBytes, 'textMaxBytes', 1, MAX_MODEL_BYTES);
-  const maxFor = kind => kind === 'audio' ? Math.min(audioMaxBytes, audioFileMaxBytes) : textMaxBytes;
+  integer(translationMaxBytes, 'translationMaxBytes', 0);
+  integer(translationMaxAgeMs, 'translationMaxAgeMs', 0, Number.MAX_SAFE_INTEGER);
+  integer(paperMaxBytes, 'paperMaxBytes', 0);
+  integer(paperFileMaxBytes, 'paperFileMaxBytes', 1, 0xffffffff);
+  const maxFor = kind => kind === 'audio' ? Math.min(audioMaxBytes, audioFileMaxBytes)
+    : kind === 'paper' ? paperFileMaxBytes : textMaxBytes;
+  const limitFor = kind => kind === 'audio' ? audioMaxBytes
+    : kind === 'translation' ? translationMaxBytes
+      : kind === 'paper' ? paperMaxBytes : 0;
   const joinInflight = coalescer();
   let queue = Promise.resolve();
   let audioGeneration = 0;
-  let translationGeneration = new AbortController();
-  let translationEpoch = 0;
+  let translationAll = { controller: new AbortController(), epoch: 0 };
+  const translationGroups = new Map();
   let audioUseMs = 0;
-  async function touchAudio(handle) {
-    audioUseMs = Math.max(Date.now(), audioUseMs + 1);
-    const when = audioUseMs / 1000;
+  let translationUseMs = 0;
+  const groupHash = group => hash(String(group)).slice(0, 16);
+  function translationState(group) {
+    if (group == null) return translationAll;
+    const id = groupHash(group);
+    let state = translationGroups.get(id);
+    if (state === undefined) {
+      state = { controller: new AbortController(), epoch: 0 };
+      translationGroups.set(id, state);
+    }
+    return state;
+  }
+  async function touch(handle, kind) {
+    // A monotonic stamp keeps LRU order stable even within one millisecond.
+    const stamp = kind === 'audio' ? (audioUseMs = Math.max(Date.now(), audioUseMs + 1)) : (translationUseMs = Math.max(Date.now(), translationUseMs + 1));
+    const when = stamp / 1000;
     await handle.utimes(when, when).catch(() => {});
   }
   function serial(work) {
@@ -158,15 +188,15 @@ export function createMediaCache({ workspaceRoot, cacheRoot = '.dsh-arxiv-reader
     if (!plainFile(stat)) throw new Error('Unsafe cache file.');
     return stat;
   }
-  async function readEntry(kind, id) {
+  async function readBytes(kind, chain, file) {
     let handle;
     try {
-      const { dir, chain } = await directory(kind);
-      const file = path.join(dir, `${id}.bin`);
       const before = await inspectFile(file);
       if (before.size <= 0n || before.size > BigInt(maxFor(kind))) return undefined;
+      if (kind === 'translation' && translationMaxAgeMs > 0 &&
+          Date.now() - Number(before.mtimeNs / 1_000_000n) > translationMaxAgeMs) return undefined;
       // Windows requires write-attributes access for futimes; read-only entries remain usable.
-      if (kind === 'audio') handle = await fs.open(file, fsConstants.O_RDWR | noFollow | noBlock).catch(() => undefined);
+      if (kind === 'audio' || kind === 'translation' || kind === 'paper') handle = await fs.open(file, fsConstants.O_RDWR | noFollow | noBlock).catch(() => undefined);
       handle ??= await fs.open(file, fsConstants.O_RDONLY | noFollow | noBlock);
       const opened = await handle.stat({ bigint: true });
       if (!plainFile(opened) || !sameFile(before, opened) || before.size !== opened.size) return undefined;
@@ -182,11 +212,54 @@ export function createMediaCache({ workspaceRoot, cacheRoot = '.dsh-arxiv-reader
       if (!plainFile(after) || after.size !== opened.size || after.mtimeNs !== opened.mtimeNs) return undefined;
       if (kind === 'audio') {
         if (!validateWav(bytes)) return undefined;
-        await touchAudio(handle);
+        await touch(handle, kind);
+      } else if (kind === 'translation' || kind === 'paper') {
+        // Record the access so LRU eviction and TTL use the most recent use.
+        await touch(handle, kind);
       }
       return bytes;
     } catch { return undefined; }
     finally { await handle?.close().catch(() => {}); }
+  }
+  function namesFor(id, group) {
+    return group == null ? [`${id}.bin`] : [`${groupHash(group)}-${id}.bin`, `${id}.bin`];
+  }
+  async function readEntry(kind, id, group = null) {
+    let location;
+    try { location = await directory(kind); } catch { return undefined; }
+    for (const name of namesFor(id, group)) {
+      const bytes = await readBytes(kind, location.chain, path.join(location.dir, name));
+      if (bytes !== undefined) return bytes;
+    }
+    return undefined;
+  }
+  async function readManyEntries(kind, specs) {
+    if (specs.length === 0) return [];
+    let location;
+    try { location = await directory(kind); } catch { return specs.map(() => undefined); }
+    const { dir, chain } = location;
+    const wanted = new Set(specs.flat());
+    const hits = new Map();
+    try {
+      // One directory scan; only a confirmed hit is opened.
+      const stream = await fs.opendir(dir);
+      for await (const entry of stream) {
+        if (!wanted.has(entry.name) || !entry.isFile()) continue;
+        hits.set(entry.name, path.join(dir, entry.name));
+      }
+    } catch { return specs.map(() => undefined); }
+    const values = [];
+    for (const names of specs) {
+      let value;
+      for (const name of names) {
+        const file = hits.get(name);
+        if (file === undefined) continue;
+        value = await readBytes(kind, chain, file);
+        if (value !== undefined) break;
+      }
+      values.push(value);
+    }
+    return values;
   }
   async function entries(dir, chain) {
     await verify(chain);
@@ -208,16 +281,16 @@ export function createMediaCache({ workspaceRoot, cacheRoot = '.dsh-arxiv-reader
       return true;
     } catch { return false; }
   }
-  async function evict(dir, chain, newest) {
+  async function evict(dir, chain, newest, limitBytes) {
     const rows = await entries(dir, chain);
     let bytes = rows.reduce((total, row) => total + row.size, 0n);
     rows.sort((a, b) => a.name === newest ? 1 : b.name === newest ? -1 : a.mtime < b.mtime ? -1 : a.mtime > b.mtime ? 1 : a.name.localeCompare(b.name));
     for (const row of rows) {
-      if (bytes <= BigInt(audioMaxBytes)) break;
+      if (bytes <= BigInt(limitBytes)) break;
       if (await unlinkEntry(chain, row)) bytes -= row.size;
     }
   }
-  async function writeEntry(kind, id, value) {
+  async function writeEntry(kind, id, value, group = null) {
     const inputSize = typeof value === 'string' ? Buffer.byteLength(value) : value?.byteLength;
     if (!(typeof value === 'string' || value instanceof Uint8Array) || !inputSize || inputSize > maxFor(kind)) return false;
     const bytes = Buffer.from(value);
@@ -226,7 +299,7 @@ export function createMediaCache({ workspaceRoot, cacheRoot = '.dsh-arxiv-reader
     try {
       const location = await directory(kind, true);
       chain = location.chain;
-      const name = `${id}.bin`;
+      const name = namesFor(id, group)[0];
       const file = path.join(location.dir, name);
       try { await inspectFile(file); } catch (error) { if (error.code !== 'ENOENT') return false; }
       temporary = path.join(location.dir, `${id}.${randomBytes(12).toString('hex')}.tmp`);
@@ -236,7 +309,7 @@ export function createMediaCache({ workspaceRoot, cacheRoot = '.dsh-arxiv-reader
       if (!plainFile(tempStat) || !sameFile(tempStat, await inspectFile(temporary))) return false;
       await verify(chain);
       await handle.writeFile(bytes);
-      if (kind === 'audio') await touchAudio(handle);
+      if (kind === 'audio' || kind === 'translation' || kind === 'paper') await touch(handle, kind);
       await handle.sync();
       await handle.close();
       handle = undefined;
@@ -245,7 +318,8 @@ export function createMediaCache({ workspaceRoot, cacheRoot = '.dsh-arxiv-reader
       try { await inspectFile(file); } catch (error) { if (error.code !== 'ENOENT') return false; }
       await fs.rename(temporary, file);
       temporary = undefined;
-      if (kind === 'audio') await evict(location.dir, chain, name).catch(() => {});
+      const limit = limitFor(kind);
+      if (limit > 0) await evict(location.dir, chain, name, limit).catch(() => {});
       return true;
     } catch { return false; }
     finally {
@@ -254,39 +328,71 @@ export function createMediaCache({ workspaceRoot, cacheRoot = '.dsh-arxiv-reader
     }
   }
   return Object.freeze({
-    read(kind, key) { return serial(() => readEntry(checkedKind(kind), keyHash(key))); },
-    write(kind, key, value) { return serial(() => writeEntry(checkedKind(kind), keyHash(key), value)); },
-    getOrCreate(kind, key, factory, { signal, scope = null, validate = () => true } = {}) {
+    read(kind, key, { group = null } = {}) { return serial(() => readEntry(checkedKind(kind), keyHash(key), group)); },
+    write(kind, key, value, { group = null } = {}) { return serial(() => writeEntry(checkedKind(kind), keyHash(key), value, group)); },
+    /** Resolve several keys with one directory scan; results align with the input order. */
+    readMany(kind, items, { group = null } = {}) {
+      const list = Array.isArray(items) ? items : [];
+      const specs = list.map((item) => {
+        const scoped = item && typeof item === 'object' && !Array.isArray(item) && Object.hasOwn(item, 'key') ? item : { key: item };
+        const itemGroup = Object.hasOwn(scoped, 'group') ? scoped.group : group;
+        return namesFor(keyHash(scoped.key), itemGroup);
+      });
+      return serial(() => readManyEntries(checkedKind(kind), specs));
+    },
+    getOrCreate(kind, key, factory, { signal, scope = null, validate = () => true, force = false, group = null } = {}) {
       checkedKind(kind);
       const id = keyHash(key);
-      const generation = kind === 'translation' ? translationGeneration.signal : undefined;
-      const admission = generation ? signal ? AbortSignal.any([signal, generation]) : generation : signal;
-      const epoch = kind === 'audio' ? audioGeneration : kind === 'translation' ? translationEpoch : 0;
-      const pendingKey = keyHash([kind, id, scope, epoch]);
+      const state = kind === 'translation' ? translationState(group) : undefined;
+      const generations = kind === 'translation' ? [translationAll.controller.signal, state.controller.signal] : [];
+      const generationAborted = () => generations.some(value => value.aborted);
+      const throwGeneration = () => { for (const value of generations) value.throwIfAborted(); };
+      const epoch = kind === 'audio' ? audioGeneration : kind === 'translation' ? [translationAll.epoch, state.epoch] : 0;
+      const epochStable = () => kind !== 'translation' || (epoch[0] === translationAll.epoch && (group == null || epoch[1] === state.epoch));
+      const admission = generations.length === 0 ? signal
+        : generations.reduce((current, value) => current ? AbortSignal.any([current, value]) : value, signal);
+      // A forced regeneration must never join or satisfy an ordinary pending request.
+      const pendingKey = keyHash([kind, id, scope, epoch, force ? randomBytes(16).toString('hex') : 0]);
       return joinInflight(pendingKey, admission, async sharedSignal => {
-        const found = await serial(() => sharedSignal.aborted || generation?.aborted ? undefined : readEntry(kind, id));
+        const found = force ? undefined : await serial(() => sharedSignal.aborted || generationAborted() || !epochStable() ? undefined : readEntry(kind, id, group));
         sharedSignal.throwIfAborted();
-        generation?.throwIfAborted();
+        throwGeneration();
         if (found && validate(found)) return found;
         const value = await withAbort(Promise.resolve().then(() => factory(sharedSignal)), sharedSignal);
         sharedSignal.throwIfAborted();
+        throwGeneration();
         if (typeof value !== 'string' && !(value instanceof Uint8Array)) throw new TypeError('Invalid generated cache value.');
         const bytes = Buffer.from(value);
         if (!validate(bytes) || (kind === 'audio' && !validateWav(bytes))) throw new Error('Invalid generated cache value.');
-        await serial(() => !sharedSignal.aborted && !generation?.aborted && (kind !== 'audio' || epoch === audioGeneration) && writeEntry(kind, id, bytes));
+        await serial(() => !sharedSignal.aborted && !generationAborted() && epochStable() &&
+          (kind !== 'audio' || epoch === audioGeneration) && writeEntry(kind, id, bytes, group));
         return bytes;
       }).then(bytes => Buffer.from(bytes));
     },
-    clearTranslations() {
-      translationGeneration.abort();
-      translationGeneration = new AbortController();
-      translationEpoch++;
+    clearTranslations({ group = null } = {}) {
+      let prefix = null;
+      if (group == null) {
+        translationAll.controller.abort();
+        translationAll = { controller: new AbortController(), epoch: translationAll.epoch + 1 };
+        for (const state of translationGroups.values()) state.controller.abort();
+        translationGroups.clear();
+      } else {
+        const id = groupHash(group);
+        const state = translationGroups.get(id);
+        if (state !== undefined) {
+          state.controller.abort();
+          state.epoch++;
+          translationGroups.delete(id);
+        }
+        prefix = `${id}-`;
+      }
       return serial(async () => {
         let location;
         try { location = await directory('translation'); }
         catch (error) { if (error.code === 'ENOENT') return 0; else throw error; }
         const { dir, chain } = location;
-        const rows = await entries(dir, chain);
+        // A paper-scoped clear must not touch other papers' entries or in-flight work.
+        const rows = (await entries(dir, chain)).filter(row => prefix === null || row.name.startsWith(prefix));
         let removed = 0;
         for (const row of rows) if (await unlinkEntry(chain, row)) removed++;
         if (removed !== rows.length) throw new Error('Not all translation cache entries could be removed.');
@@ -312,6 +418,23 @@ export function createMediaCache({ workspaceRoot, cacheRoot = '.dsh-arxiv-reader
           bytes = (await entries(dir, chain)).reduce((n, row) => n + row.size, 0n);
         } catch { /* Cache is optional. */ }
         return { bytes: Number(bytes), limitBytes: audioMaxBytes };
+      });
+    },
+    translationStats() {
+      return serial(async () => {
+        let bytes = 0n, count = 0;
+        const papers = new Set();
+        try {
+          const { dir, chain } = await directory('translation');
+          const rows = await entries(dir, chain);
+          bytes = rows.reduce((n, row) => n + row.size, 0n);
+          count = rows.length;
+          for (const row of rows) {
+            const prefix = GROUP_PREFIX.exec(row.name)?.[0];
+            if (prefix) papers.add(prefix);
+          }
+        } catch { /* Cache is optional. */ }
+        return { bytes: Number(bytes), limitBytes: translationMaxBytes, entries: count, papers: papers.size };
       });
     },
   });
@@ -484,20 +607,77 @@ async function modelWithCache({ cache, kind, key, signal, model, validate }) {
   return utf8.decode(bytes);
 }
 
+function translationKeys({ cacheIdentity, route, request, targetLanguage, fragmentId, cacheMatch }) {
+  // Version 2 keys bind the model route; the model-independent layouts are
+  // written under their own version so both can be read back compatibly.
+  const exact = [2, cacheIdentity, route, request];
+  const prompt = [3, cacheIdentity, request];
+  const language = [4, cacheIdentity, fragmentId, targetLanguage];
+  if (cacheMatch === 'strict') return { keys: [exact], write: [exact] };
+  if (cacheMatch === 'prompt') return { keys: [prompt, exact], write: [prompt, language] };
+  // The language layout keeps a shared index so it can also reuse entries
+  // generated under the prompt layout with any instructions.
+  return { keys: [language, prompt, exact], write: [language] };
+}
+
+/**
+ * Build the translation prompt and every cache key that may hold its result.
+ * The same plan is used for generation and for batch cache lookups so the
+ * reader can reuse what either path already stored.
+ */
+export function translationPlan({ tokens, text, placeholders, targetLanguage, route, prompt, cacheIdentity = null, cacheMatch = 'strict' } = {}) {
+  if (!TRANSLATION_CACHE_MATCHES.includes(cacheMatch)) throw new TypeError('Invalid translation cache match mode.');
+  assertText(targetLanguage, 'target language', { maxBytes: 128 });
+  const template = makeTemplate({ tokens, text, placeholders });
+  const request = modelPrompt(translationRules, prompt, { targetLanguage, text: template.input });
+  const fragmentId = hash(template.input);
+  const layout = translationKeys({ cacheIdentity, route, request, targetLanguage, fragmentId, cacheMatch });
+  return {
+    template,
+    request,
+    translatable: template.translatable,
+    keys: layout.keys,
+    writeKeys: layout.write,
+    restore: output => template.restore(output),
+    restoreBytes: bytes => template.restore(utf8.decode(bytes)),
+  };
+}
+
 /** Translate one fragment while retaining protected inline objects and their order. */
-export async function translateInline({ tokens, text, placeholders, targetLanguage, generate, route, prompt, cache, cacheIdentity = null, signal } = {}) {
+export async function translateInline({ tokens, text, placeholders, targetLanguage, generate, route, prompt, cache, cacheIdentity = null, signal,
+  cacheMatch = 'strict', cacheGroup = null, force = false } = {}) {
   assertModel(generate, route, prompt);
   assertText(targetLanguage, 'target language', { maxBytes: 128 });
   if (signal?.aborted) throw abortError();
-  const template = makeTemplate({ tokens, text, placeholders });
-  if (!template.translatable) return tokens === undefined ? text : structuredClone(tokens);
-  const fields = { targetLanguage, text: template.input };
-  const request = modelPrompt(translationRules, prompt, fields);
-  const result = await modelWithCache({ cache, kind: 'translation', key: [2, cacheIdentity, route, request], signal,
-    model: shared => generatedText(generate, route, request, shared),
-    validate: output => { assertText(output, 'translation output'); template.restore(output); },
-  });
-  return template.restore(result);
+  const plan = translationPlan({ tokens, text, placeholders, targetLanguage, route, prompt, cacheIdentity, cacheMatch });
+  if (!plan.translatable) return tokens === undefined ? text : structuredClone(tokens);
+  if (!cache) {
+    const output = await generatedText(generate, route, plan.request, signal);
+    return plan.restore(output);
+  }
+  const validate = (value) => {
+    try { plan.restoreBytes(value); return true; }
+    catch { return false; }
+  };
+  if (!force) {
+    // Try every compatible layout before paying for another generation.
+    for (const bytes of await cache.readMany('translation', plan.keys, { group: cacheGroup })) {
+      if (bytes === undefined) continue;
+      try { return plan.restoreBytes(bytes); } catch { /* stale or corrupt entry */ }
+    }
+  }
+  const bytes = await cache.getOrCreate('translation', plan.writeKeys[0], async (shared) => {
+    const output = await generatedText(generate, route, plan.request, shared);
+    plan.template.restore(output);
+    return output;
+  }, { signal, group: cacheGroup, force, validate });
+  // Publish the compatibility index so a later, looser matching mode can
+  // reuse this translation. A failed secondary write never fails the request.
+  for (const key of plan.writeKeys.slice(1)) {
+    if (signal?.aborted) break;
+    await cache.write('translation', key, bytes, { group: cacheGroup });
+  }
+  return plan.restoreBytes(bytes);
 }
 
 /** Adapt one bounded piece of reader text into a plain text narration. */

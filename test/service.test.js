@@ -4,16 +4,34 @@ import { createReaderService, validateSettings, WorkQueue } from '../service.js'
 import { ReaderState } from '../reader-state.js'
 import { apply as applyTools } from '../reader-tools.js'
 import { apply as applyHost } from '../index.js'
-import { createDeepSeekTts } from '../media.js'
+import { createDeepSeekTts, createMediaCache, translationPlan } from '../media.js'
 import { EventEmitter } from 'node:events'
-import { mkdtemp, realpath, rm } from 'node:fs/promises'
+import { mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
+import { normalizeArxivInput } from '../paper.js'
 
 const fixture = {
   id: '2401.01234v2', title: 'First paper', absUrl: 'https://arxiv.org/abs/2401.01234v2', htmlUrl: 'https://arxiv.org/html/2401.01234v2',
   sections: [{ id: 's1', level: 1, title: 'Context', blocks: [{ id: 'p1', type: 'paragraph', inlines: [{ type: 'text', text: 'Hello' }] }] }],
 }
 const other = { ...fixture, id: '2401.01235v1', title: 'Second paper' }
+const cachePaper = {
+  id: '2402.00001v1', title: 'Cached paper', absUrl: 'https://arxiv.org/abs/2402.00001v1', htmlUrl: 'https://arxiv.org/html/2402.00001v1',
+  sections: [{
+    id: 'c1', level: 1, title: 'Intro', blocks: [
+      { id: 'cp1', type: 'paragraph', inlines: [{ type: 'text', text: 'Alpha' }] },
+      { id: 'ct1', type: 'table', caption: [{ type: 'text', text: 'Caption' }], rows: [
+        [{ header: true, inlines: [{ type: 'text', text: 'Head' }] }],
+        [{ header: false, inlines: [{ type: 'text', text: 'Cell' }] }],
+      ] },
+      { id: 'cf1', type: 'figure', caption: [{ type: 'text', text: 'Figure caption' }], images: [{ src: 'https://example.invalid/f.png', alt: 'figure' }] },
+      { id: 'cm1', type: 'math', math: { text: 'x^2', mathml: null }, label: '1' },
+      { id: 'cl1', type: 'list', ordered: false, items: [{ id: 'cli1', blocks: [{ id: 'cp2', type: 'paragraph', inlines: [{ type: 'text', text: 'Item' }] }] }] },
+      { id: 'cpre', type: 'pre', inlines: [{ type: 'text', text: 'code sample' }] },
+    ],
+  }],
+}
+const otherCached = { ...cachePaper, id: '2402.00002v1', title: 'Second cached paper', absUrl: 'https://arxiv.org/abs/2402.00002v1', htmlUrl: 'https://arxiv.org/html/2402.00002v1' }
 const allow = new AbortController().signal
 
 function fakeHarness() {
@@ -34,6 +52,58 @@ test('settings validate language, signed-provider routing shape and bounds', () 
   assert.throws(() => validateSettings({ targetLanguage: 'not a language' }), /valid BCP/)
   assert.throws(() => validateSettings({ preload: 11 }), /preload/)
   assert.throws(() => validateSettings({ apiKey: 'secret' }), /Unknown/)
+})
+
+test('translation picker projects only usable routes from the shared GUI catalog', async () => {
+  const { ctx } = fakeHarness()
+  const model = { id: 'acme/translate', name: 'Writer', reasoning: { efforts: [] } }
+  const group = id => ({ id, name: `Name ${id}`, models: [model] })
+  let catalog = { groups: ['sdk-private', 'deepseek-official', 'deepseek-account', 'second'].map(group), failures: [{ id: 'broken', name: 'Broken', message: 'private provider exception' }] }
+  ctx.get = key => key === 'sessionController' ? { modelCatalog: async () => catalog } : undefined
+  const service = createReaderService(ctx, {})
+  const list = () => service.dispatch({ action: 'list_translation_models' }, allow)
+  assert.deepEqual(await list(), { providers: ['deepseek-account', 'deepseek-official', 'sdk-private', 'second'].map(id => ({ id, name: `Name ${id}`, models: [{ id: 'acme/translate', name: 'Writer' }] })) })
+  catalog.groups = []
+  await assert.rejects(list(), e => e.code === 'model_catalog_failed' && !e.message.includes('private provider exception'))
+  catalog.failures = []
+  assert.deepEqual(await list(), { providers: [] })
+  ctx.get = () => undefined
+  await assert.rejects(list(), { code: 'model_catalog_failed' })
+})
+
+test('save validates only new translation routes and does not mutate the conversation model', async () => {
+  const { ctx, reader } = fakeHarness()
+  const initialSelection = reader.model.current()
+  let stored = { translationModel: 'retired/legacy' }, lookups = 0, writes = 0
+  const catalog = { groups: [{ id: 'new', name: 'Provider', models: [{ id: 'vendor/m', name: 'Writer' }] }], failures: [] }
+  ctx.fiber = { entry: {} }
+  const originalGet = ctx.get
+  ctx.get = key => key === 'configEditor' ? { edit: async (_entry, fn) => { stored = fn(stored); writes++ } }
+    : key === 'sessionController' ? { modelCatalog: async () => { lookups++; return catalog } } : originalGet(key)
+  const routes = []
+  const service = createReaderService(ctx, stored, { generate: async (_ctx, { route }) => { routes.push(route); return 'Translated' } })
+  const save = settings => service.dispatch({ action: 'save_settings', settings }, allow)
+  assert.equal((await save({ translationPrompt: 'test', translationModel: stored.translationModel })).settings.translationModel, 'retired/legacy')
+  assert.equal(lookups, 0)
+  const result = await save({ translationModel: 'new/vendor/m' })
+  assert.equal(result.settings.translationModel, 'new/vendor/m')
+  assert.equal(lookups, 1)
+  service.state.open(reader.id, fixture)
+  const translate = () => service.dispatch({ action: 'translate', sessionId: reader.id, paperId: fixture.id, blockId: 'p1' }, allow)
+  await translate()
+  assert.deepEqual(routes, [{ provider: 'new', model: 'vendor/m' }])
+  assert.deepEqual(reader.model.current(), initialSelection)
+  catalog.failures.push({ id: 'offline', name: 'Offline', message: 'private failure' })
+  await assert.rejects(save({ translationModel: 'offline/vendor/m' }), { code: 'model_catalog_failed' })
+  await assert.rejects(save({ translationModel: 'removed/vendor/m' }), { code: 'translation_model_unavailable' })
+  assert.equal(stored.translationModel, 'new/vendor/m')
+  assert.equal(writes, 2)
+  catalog.groups = []
+  await save({ voice: 'tide' })
+  await save({ translationModel: '' })
+  assert.equal(lookups, 3)
+  await translate()
+  assert.deepEqual(routes[1], initialSelection)
 })
 
 test('a question keeps the admitted paper after tab switches and closure', () => {
@@ -147,7 +217,8 @@ test('clearing translations stops stalled workspace jobs and regenerates without
   current = 'stall'
   const rejected = assert.rejects(translate('p1'), { code: 'translation_reset' })
   await pending
-  assert.deepEqual(await service.dispatch({ action: 'clear_translations', sessionId }, allow), { removed: 1, persisted: true })
+  // The prompt layout also publishes its language-compatible index.
+  assert.deepEqual(await service.dispatch({ action: 'clear_translations', sessionId }, allow), { removed: 2, persisted: true })
   await rejected
   assert.equal(modelSignal.aborted, true)
   current = 'fresh translation'
@@ -236,4 +307,288 @@ test('HTTP route requires authenticated owner and script-only requests and relea
   assert.deepEqual(speechResponse.body, { error: { code: 'narration_auth', message: 'The narration model rejected authentication.' } })
   dispose()
   assert.equal(unregistered, true)
+})
+
+async function cacheHarness(t) {
+  const temp = await mkdtemp(path.join(process.cwd(), '.reader-cache-test-'))
+  t.after(() => rm(temp, { recursive: true, force: true }))
+  const dir = await realpath(temp)
+  const { ctx, reader } = fakeHarness()
+  ctx.workspaceRegistry.list = () => [{ path: dir, sessionIds: ['reader'] }]
+  const originalGet = ctx.get
+  ctx.get = key => key === 'sandboxPolicy' ? { resolve: () => ({ workspaceRoot: dir, mode: 'workspace-write' }) } : originalGet(key)
+  return { ctx, reader, dir }
+}
+
+const languageLabel = (language) => {
+  const name = new Intl.DisplayNames(['en'], { type: 'language', fallback: 'none' }).of(language)
+  return name ? `${name} (${language})` : language
+}
+
+test('translation cache settings validate, default and reject unknown keys', () => {
+  const defaults = validateSettings({})
+  assert.equal(defaults.translationCacheEnabled, true)
+  assert.equal(defaults.translationCacheStorage, 'both')
+  assert.equal(defaults.translationCacheMatch, 'prompt')
+  assert.equal(defaults.translationCacheMiB, 64)
+  assert.equal(defaults.translationCacheTtlDays, 0)
+  assert.equal(defaults.translationPrefetchSections, 1)
+  const merged = validateSettings({ voice: 'tide' })
+  assert.equal(merged.voice, 'tide')
+  assert.equal(merged.translationCacheEnabled, true)
+  assert.equal(merged.translationPrefetchSections, 1)
+  for (const value of [11, -1, 1.5, '1', null]) {
+    assert.throws(() => validateSettings({ translationPrefetchSections: value }), /prefetch/)
+  }
+  assert.equal(validateSettings({ translationPrefetchSections: 0 }).translationPrefetchSections, 0)
+  assert.equal(validateSettings({ translationPrefetchSections: 3 }).translationPrefetchSections, 3)
+  assert.equal(validateSettings({ translationPrefetchSections: 10 }).translationPrefetchSections, 10)
+  for (const patch of [
+    { translationCacheEnabled: 'yes' }, { translationCacheStorage: 'disk' }, { translationCacheMatch: 'model' },
+    { translationCacheMiB: 3 }, { translationCacheMiB: 1025 }, { translationCacheTtlDays: -1 }, { translationCacheTtlDays: 366 },
+    { translationCacheMiB: 4.5 }, { unknownCacheOption: true },
+  ]) {
+    assert.throws(() => validateSettings(patch), /translation cache|Unknown/)
+  }
+  assert.equal(validateSettings({ translationCacheStorage: 'workspace', translationCacheMatch: 'strict', translationCacheMiB: 1024, translationCacheTtlDays: 365 }).translationCacheMatch, 'strict')
+})
+
+test('cached translations batch-hit without model calls and force regenerates', async t => {
+  const { ctx, dir } = await cacheHarness(t)
+  let calls = 0
+  const service = createReaderService(ctx, { translationCacheMatch: 'prompt' }, {
+    fetchPaper: async () => cachePaper,
+    generate: async () => { calls++; return `译${calls}` },
+  })
+  const sessionId = 'reader'
+  await service.dispatch({ action: 'paper', paper: cachePaper.id, sessionId }, allow)
+  const translate = (blockId, extra = {}) => service.dispatch({ action: 'translate', sessionId, paperId: cachePaper.id, blockId, ...extra }, allow)
+  assert.equal((await translate('paper:title')).inlines[0].text, '译1')
+  assert.equal((await translate('cp1')).inlines[0].text, '译2')
+  assert.equal(calls, 2)
+  const info = await service.dispatch({ action: 'cached_translations', sessionId, paperId: cachePaper.id, language: 'zh' }, allow)
+  assert.equal(calls, 2)
+  assert.equal(info.workspaceAvailable, true)
+  assert.equal(info.cacheEnabled, true)
+  assert.equal(info.storage, 'both')
+  assert.match(info.cacheSignature, /^[0-9a-f]{64}$/)
+  const blocks = new Map(info.blocks.map(({ id, block }) => [id, block]))
+  assert.equal(blocks.get('paper:title').inlines[0].text, '译1')
+  assert.equal(blocks.get('cp1').inlines[0].text, '译2')
+  assert.equal(info.cachedCount, 2)
+  assert.equal(info.cachedCount, info.blocks.length)
+  assert.ok(info.totalCount > 2)
+  // A table is cached only when the caption and every translated cell resolved.
+  const stats = await service.dispatch({ action: 'translation_stats', sessionId }, allow)
+  assert.equal(stats.unavailable, false)
+  assert.equal(stats.limitBytes, 64 * 1024 * 1024)
+  assert.equal(stats.entries, 4)
+  assert.ok(stats.bytes > 0)
+  assert.equal(stats.papers, 1)
+  assert.equal((await service.dispatch({ action: 'cached_translations', sessionId, paperId: cachePaper.id, language: 'zh' }, allow)).cachedCount, 2)
+})
+
+test('translation match modes decide whether a model switch reuses the cache', async t => {
+  for (const [match, expected] of [['prompt', 1], ['language', 1], ['strict', 2]]) {
+    const { ctx, reader } = await cacheHarness(t)
+    let calls = 0
+    const service = createReaderService(ctx, { translationCacheMatch: match }, {
+      fetchPaper: async () => fixture,
+      generate: async () => { calls++; return `译${calls}` },
+    })
+    const sessionId = 'reader'
+    await service.dispatch({ action: 'paper', paper: fixture.id, sessionId }, allow)
+    const translate = () => service.dispatch({ action: 'translate', sessionId, paperId: fixture.id, blockId: 'paper:title' }, allow)
+    assert.equal((await translate()).inlines[0].text, '译1')
+    reader.model.current = () => ({ provider: 'fixture', model: 'm2' })
+    assert.equal((await translate()).inlines[0].text, match === 'strict' ? '译2' : '译1')
+    assert.equal(calls, expected)
+  }
+})
+
+test('translation cache reads prompt and exact layouts across services', async t => {
+  const { ctx } = await cacheHarness(t)
+  let calls = 0
+  const build = (settings) => createReaderService(ctx, settings, {
+    fetchPaper: async () => fixture,
+    generate: async () => { calls++; return `译${calls}` },
+  })
+  const sessionId = 'reader'
+  const exact = build({ translationCacheMatch: 'strict' })
+  await exact.dispatch({ action: 'paper', paper: fixture.id, sessionId }, allow)
+  assert.equal((await exact.dispatch({ action: 'translate', sessionId, paperId: fixture.id, blockId: 'paper:title' }, allow)).inlines[0].text, '译1')
+  // A looser mode still reads the previous version 2 entry for the same request.
+  const compatible = build({ translationCacheMatch: 'language' })
+  await compatible.dispatch({ action: 'paper', paper: fixture.id, sessionId }, allow)
+  assert.equal((await compatible.dispatch({ action: 'translate', sessionId, paperId: fixture.id, blockId: 'paper:title' }, allow)).inlines[0].text, '译1')
+  assert.equal(calls, 1)
+  const prompt = build({ translationCacheMatch: 'prompt', translationPrompt: 'Prefer short sentences.' })
+  await prompt.dispatch({ action: 'paper', paper: fixture.id, sessionId }, allow)
+  assert.equal((await prompt.dispatch({ action: 'translate', sessionId, paperId: fixture.id, blockId: 'paper:title' }, allow)).inlines[0].text, '译2')
+  // A changed prompt generates anew under the prompt layout.
+  const changed = build({ translationCacheMatch: 'prompt', translationPrompt: 'Use formal wording.' })
+  await changed.dispatch({ action: 'paper', paper: fixture.id, sessionId }, allow)
+  assert.equal((await changed.dispatch({ action: 'translate', sessionId, paperId: fixture.id, blockId: 'paper:title' }, allow)).inlines[0].text, '译3')
+  // The language layout ignores the prompt and reuses the shared index.
+  const language = build({ translationCacheMatch: 'language', translationPrompt: 'Anything at all.' })
+  await language.dispatch({ action: 'paper', paper: fixture.id, sessionId }, allow)
+  assert.equal((await language.dispatch({ action: 'translate', sessionId, paperId: fixture.id, blockId: 'paper:title' }, allow)).inlines[0].text, '译3')
+  assert.equal(calls, 3)
+})
+
+test('force translation bypasses and then overwrites the workspace cache', async t => {
+  const { ctx } = await cacheHarness(t)
+  let calls = 0, response = 'first'
+  const service = createReaderService(ctx, {}, {
+    fetchPaper: async () => fixture,
+    generate: async () => { calls++; return response },
+  })
+  const sessionId = 'reader'
+  await service.dispatch({ action: 'paper', paper: fixture.id, sessionId }, allow)
+  const translate = (force) => service.dispatch({ action: 'translate', sessionId, paperId: fixture.id, blockId: 'paper:title', force }, allow)
+  assert.equal((await translate()).inlines[0].text, 'first')
+  response = 'second'
+  assert.equal((await translate(true)).inlines[0].text, 'second')
+  assert.equal(calls, 2)
+  assert.equal((await translate()).inlines[0].text, 'second')
+  assert.equal(calls, 2)
+})
+
+test('partial table translations are not reported as cached blocks', async t => {
+  const { ctx, dir } = await cacheHarness(t)
+  const service = createReaderService(ctx, {}, { fetchPaper: async () => cachePaper, generate: async () => 'generated' })
+  const sessionId = 'reader'
+  await service.dispatch({ action: 'paper', paper: cachePaper.id, sessionId }, allow)
+  const cache = createMediaCache({ workspaceRoot: dir })
+  const table = cachePaper.sections[0].blocks[1]
+  const write = async (tokens, value) => {
+    const plan = translationPlan({ tokens, targetLanguage: languageLabel('zh'), route: { provider: 'fixture', model: 'm' }, prompt: undefined, cacheIdentity: [cachePaper.id, table.id], cacheMatch: 'prompt' })
+    assert.equal(await cache.write('translation', plan.keys[0], value, { group: cachePaper.id }), true)
+  }
+  await write(table.caption, '译caption')
+  await write(table.rows[0][0].inlines, '译head')
+  const partial = await service.dispatch({ action: 'cached_translations', sessionId, paperId: cachePaper.id, language: 'zh' }, allow)
+  assert.equal(partial.blocks.some(({ id }) => id === table.id), false)
+  await write(table.rows[1][0].inlines, '译cell')
+  const full = await service.dispatch({ action: 'cached_translations', sessionId, paperId: cachePaper.id, language: 'zh' }, allow)
+  const { block } = full.blocks.find(({ id }) => id === table.id)
+  assert.equal(block.caption[0].text, '译caption')
+  assert.equal(block.rows[0][0].inlines[0].text, '译head')
+  assert.equal(block.rows[1][0].inlines[0].text, '译cell')
+})
+
+test('clearing one paper keeps the other paper cached', async t => {
+  const { ctx } = await cacheHarness(t)
+  let calls = 0
+  const service = createReaderService(ctx, {}, {
+    fetchPaper: async id => (id === otherCached.id ? otherCached : cachePaper),
+    generate: async () => { calls++; return `译${calls}` },
+  })
+  const sessionId = 'reader'
+  await service.dispatch({ action: 'paper', paper: cachePaper.id, sessionId }, allow)
+  await service.dispatch({ action: 'translate', sessionId, paperId: cachePaper.id, blockId: 'paper:title' }, allow)
+  await service.dispatch({ action: 'paper', paper: otherCached.id, sessionId }, allow)
+  await service.dispatch({ action: 'translate', sessionId, paperId: otherCached.id, blockId: 'paper:title' }, allow)
+  const before = await service.dispatch({ action: 'translation_stats', sessionId }, allow)
+  assert.equal(before.papers, 2)
+  assert.equal(before.entries, 4)
+  assert.deepEqual(await service.dispatch({ action: 'clear_translations', sessionId, paperId: cachePaper.id }, allow), { removed: 2, persisted: true })
+  const after = await service.dispatch({ action: 'translation_stats', sessionId }, allow)
+  assert.equal(after.entries, 2)
+  assert.equal(after.papers, 1)
+  const cleared = await service.dispatch({ action: 'cached_translations', sessionId, paperId: cachePaper.id, language: 'zh' }, allow)
+  assert.equal(cleared.cachedCount, 0)
+  const kept = await service.dispatch({ action: 'cached_translations', sessionId, paperId: otherCached.id, language: 'zh' }, allow)
+  assert.equal(kept.cachedCount, 1)
+  await service.dispatch({ action: 'clear_translations', sessionId }, allow)
+  assert.equal((await service.dispatch({ action: 'translation_stats', sessionId }, allow)).entries, 0)
+})
+
+test('disabled or browser-only translation cache never touches workspace files', async t => {
+  for (const settings of [{ translationCacheEnabled: false }, { translationCacheStorage: 'browser' }]) {
+    const { ctx, dir } = await cacheHarness(t)
+    let calls = 0
+    const service = createReaderService(ctx, settings, {
+      fetchPaper: async () => fixture,
+      generate: async () => { calls++; return `译${calls}` },
+    })
+    const sessionId = 'reader'
+    await service.dispatch({ action: 'paper', paper: fixture.id, sessionId }, allow)
+    assert.equal((await service.dispatch({ action: 'translate', sessionId, paperId: fixture.id, blockId: 'paper:title' }, allow)).inlines[0].text, '译1')
+    await assert.rejects(readdir(path.join(dir, '.dsh-arxiv-reader', 'translation')), { code: 'ENOENT' })
+    const info = await service.dispatch({ action: 'cached_translations', sessionId, paperId: fixture.id, language: 'zh' }, allow)
+    assert.equal(info.workspaceAvailable, false)
+    assert.equal(info.cachedCount, 0)
+    assert.match(info.cacheSignature, /^[0-9a-f]{64}$/)
+    const stats = await service.dispatch({ action: 'translation_stats', sessionId }, allow)
+    assert.equal(stats.unavailable, true)
+    assert.equal(stats.bytes, 0)
+    assert.equal(stats.limitBytes, 64 * 1024 * 1024)
+  }
+})
+
+const cachedPaperHtml = '<!doctype html><html><body><article class="ltx_document"><h1 class="ltx_title_document">Cached paper</h1><p>Body text.</p></article></body></html>'
+
+test('downloaded paper HTML is cached and reused without another request', async t => {
+  const { ctx, dir } = await cacheHarness(t)
+  const id = '2401.09999v1'
+  let fetches = 0
+  const service = createReaderService(ctx, {}, {
+    fetchPaperHtml: async (requested) => {
+      fetches++
+      assert.equal(requested, id)
+      return { html: cachedPaperHtml, ref: normalizeArxivInput(id) }
+    },
+  })
+  const sessionId = 'reader'
+  const open = () => service.dispatch({ action: 'paper', paper: id, sessionId }, allow)
+  assert.equal((await open()).title, 'Cached paper')
+  assert.equal(fetches, 1)
+  service.state.close(sessionId, id)
+  assert.equal((await open()).title, 'Cached paper')
+  assert.equal(fetches, 1)
+  const paperDir = path.join(dir, '.dsh-arxiv-reader', 'paper')
+  const files = await readdir(paperDir)
+  assert.equal(files.length, 1)
+  // A damaged cache entry is ignored and replaced by a fresh download.
+  await writeFile(path.join(paperDir, files[0]), 'not gzip')
+  service.state.close(sessionId, id)
+  assert.equal((await open()).title, 'Cached paper')
+  assert.equal(fetches, 2)
+})
+
+test('resolving an unversioned ID also seeds the versioned paper cache', async t => {
+  const { ctx, dir } = await cacheHarness(t)
+  const versioned = '2401.09999v2'
+  let fetches = 0
+  const service = createReaderService(ctx, {}, {
+    fetchPaperHtml: async (requested) => {
+      fetches++
+      assert.ok(requested === '2401.09999' || requested === versioned)
+      return { html: cachedPaperHtml, ref: normalizeArxivInput(versioned) }
+    },
+  })
+  const sessionId = 'reader'
+  assert.equal((await service.dispatch({ action: 'paper', paper: '2401.09999', sessionId }, allow)).id, versioned)
+  assert.equal(fetches, 1)
+  service.state.close(sessionId, versioned)
+  assert.equal((await service.dispatch({ action: 'paper', paper: versioned, sessionId }, allow)).id, versioned)
+  assert.equal(fetches, 1)
+  assert.equal((await readdir(path.join(dir, '.dsh-arxiv-reader', 'paper'))).length, 2)
+})
+
+test('paper HTML is fetched again when no writable workspace exists', async () => {
+  const { ctx } = fakeHarness()
+  const id = '2401.09999v1'
+  let fetches = 0
+  const service = createReaderService(ctx, {}, {
+    fetchPaperHtml: async () => {
+      fetches++
+      return { html: cachedPaperHtml, ref: normalizeArxivInput(id) }
+    },
+  })
+  assert.equal((await service.dispatch({ action: 'paper', paper: id, sessionId: 'reader' }, allow)).title, 'Cached paper')
+  service.state.close('reader', id)
+  assert.equal((await service.dispatch({ action: 'paper', paper: id, sessionId: 'reader' }, allow)).title, 'Cached paper')
+  assert.equal(fetches, 2)
 })

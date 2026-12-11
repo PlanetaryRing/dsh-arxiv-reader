@@ -103,8 +103,8 @@ async function readBody(response, maxBytes, budget, signal) {
   }
 }
 
-/** Fetch only the canonical HTML for this ID; the timeout covers redirects and the streamed download. */
-export async function fetchPaper(input, { fetch: fetcher = globalThis.fetch, timeoutMs = 15_000, maxBytes = DEFAULT_BYTES, signal } = {}) {
+/** Download only the canonical HTML for this ID; the timeout covers redirects and the streamed download. */
+export async function fetchPaperHtml(input, { fetch: fetcher = globalThis.fetch, timeoutMs = 15_000, maxBytes = DEFAULT_BYTES, signal } = {}) {
   const normalized = normalizeArxivInput(input);
   if (typeof fetcher !== 'function' || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60_000
       || !Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_BYTES
@@ -182,7 +182,13 @@ export async function fetchPaper(input, { fetch: fetcher = globalThis.fetch, tim
   } finally {
     clearTimeout(timer);
   }
-  return parsePaperHtml(html, finalRef);
+  return { html, ref: finalRef };
+}
+
+/** Fetch and parse one arXiv paper. */
+export async function fetchPaper(input, options = {}) {
+  const { html, ref } = await fetchPaperHtml(input, options);
+  return parsePaperHtml(html, ref);
 }
 
 const tag = (node) => node?.tagName;

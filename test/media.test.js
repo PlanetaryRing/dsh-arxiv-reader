@@ -5,7 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import {
   createMediaCache, translateInline, createSpeakableScript, createDeepSeekTts,
-  validateWav, normalizeTtsLanguage, splitTtsText, DEFAULT_AUDIO_CACHE_BYTES, DEEPSEEK_TTS_URL,
+  validateWav, normalizeTtsLanguage, splitTtsText, DEFAULT_AUDIO_CACHE_BYTES, DEFAULT_TRANSLATION_CACHE_BYTES,
+  DEEPSEEK_TTS_URL, translationPlan,
 } from '../media.js';
 
 const fixtureKey = 'mock-api-key-do-not-log';
@@ -411,3 +412,169 @@ test('cache ignores corrupted on-disk audio and does not resurrect audio cleared
   assert.deepEqual(await readdir(audioDir), []);
   assert.equal(await cache.write('audio', 'broken', audio.subarray(0, -2)), false);
 });
+
+test('translation cache enforces its own LRU limit and reports usage', async t => {
+  const root = await fixture(t);
+  const value = 'x'.repeat(400);
+  const cache = createMediaCache({ workspaceRoot: root, translationMaxBytes: 900 });
+  await cache.write('translation', 'a', value);
+  await cache.write('translation', 'b', value);
+  assert.deepEqual(await cache.translationStats(), { bytes: 800, limitBytes: 900, entries: 2, papers: 0 });
+  // Refresh "a" so "b" becomes the least recently used entry.
+  assert.equal((await cache.read('translation', 'a')).toString(), value);
+  await cache.write('translation', 'c', value);
+  assert.equal(await cache.read('translation', 'b'), undefined);
+  assert.equal((await cache.read('translation', 'a')).toString(), value);
+  assert.equal((await cache.read('translation', 'c')).toString(), value);
+  assert.deepEqual(await cache.translationStats(), { bytes: 800, limitBytes: 900, entries: 2, papers: 0 });
+  assert.deepEqual(await createMediaCache({ workspaceRoot: root }).translationStats(), { bytes: 800, limitBytes: DEFAULT_TRANSLATION_CACHE_BYTES, entries: 2, papers: 0 });
+});
+
+test('translation TTL uses the last access time and refreshes it on a hit', async t => {
+  const expiredRoot = await fixture(t);
+  const expired = createMediaCache({ workspaceRoot: expiredRoot, translationMaxAgeMs: 60_000 });
+  await expired.write('translation', 'entry', 'value');
+  const expiredDir = path.join(expiredRoot, '.dsh-arxiv-reader', 'translation');
+  const [expiredName] = await readdir(expiredDir);
+  const old = new Date(Date.now() - 120_000);
+  await utimes(path.join(expiredDir, expiredName), old, old);
+  assert.equal(await expired.read('translation', 'entry'), undefined);
+
+  const freshRoot = await fixture(t);
+  const fresh = createMediaCache({ workspaceRoot: freshRoot, translationMaxAgeMs: 60_000 });
+  await fresh.write('translation', 'entry', 'value');
+  const freshDir = path.join(freshRoot, '.dsh-arxiv-reader', 'translation');
+  const [freshName] = await readdir(freshDir);
+  const recent = new Date(Date.now() - 20_000);
+  await utimes(path.join(freshDir, freshName), recent, recent);
+  assert.equal((await fresh.read('translation', 'entry')).toString(), 'value');
+  // The hit refreshes the access stamp, so the entry no longer looks old.
+  const refreshed = await lstat(path.join(freshDir, freshName));
+  assert.ok(Date.now() - refreshed.mtimeMs < 10_000);
+
+  const eternalRoot = await fixture(t);
+  const eternal = createMediaCache({ workspaceRoot: eternalRoot });
+  await eternal.write('translation', 'entry', 'value');
+  const eternalDir = path.join(eternalRoot, '.dsh-arxiv-reader', 'translation');
+  const [eternalName] = await readdir(eternalDir);
+  const ancient = new Date('2000-01-01T00:00:00Z');
+  await utimes(path.join(eternalDir, eternalName), ancient, ancient);
+  assert.equal((await eternal.read('translation', 'entry')).toString(), 'value');
+});
+
+test('translation groups isolate papers, clear one group, and read legacy entries', async t => {
+  const root = await fixture(t);
+  const cache = createMediaCache({ workspaceRoot: root });
+  await cache.write('translation', 'legacy', 'old');
+  assert.equal((await cache.read('translation', 'legacy', { group: 'paper-a' })).toString(), 'old');
+  await cache.write('translation', 'one', 'A1', { group: 'paper-a' });
+  await cache.write('translation', 'two', 'B1', { group: 'paper-b' });
+  const dir = path.join(root, '.dsh-arxiv-reader', 'translation');
+  const names = await readdir(dir);
+  assert.equal(names.length, 3);
+  for (const name of names) assert.match(name, /^(?:[0-9a-f]{16}-)?[0-9a-f]{64}\.bin$/);
+  assert.deepEqual(await cache.translationStats(), { bytes: 7, limitBytes: DEFAULT_TRANSLATION_CACHE_BYTES, entries: 3, papers: 2 });
+
+  let startA, startB, releaseA, releaseB;
+  const startedA = new Promise(resolve => { startA = resolve; });
+  const startedB = new Promise(resolve => { startB = resolve; });
+  const stalledA = assert.rejects(cache.getOrCreate('translation', 'inflight-a', () => {
+    startA();
+    return new Promise(resolve => { releaseA = resolve; });
+  }, { group: 'paper-a' }), { name: 'AbortError' });
+  const otherPaper = cache.getOrCreate('translation', 'inflight-b', () => {
+    startB();
+    return new Promise(resolve => { releaseB = resolve; });
+  }, { group: 'paper-b' });
+  await startedA;
+  await startedB;
+  assert.equal(await cache.clearTranslations({ group: 'paper-a' }), 1);
+  await stalledA;
+  releaseA('stale');
+  releaseB('B value');
+  assert.equal((await otherPaper).toString(), 'B value');
+  assert.equal(await cache.read('translation', 'one', { group: 'paper-a' }), undefined);
+  assert.equal((await cache.read('translation', 'two', { group: 'paper-b' })).toString(), 'B1');
+  assert.equal((await cache.read('translation', 'inflight-b', { group: 'paper-b' })).toString(), 'B value');
+  assert.equal((await cache.read('translation', 'legacy')).toString(), 'old');
+});
+
+test('translation cache match modes reuse across routes, prompts and legacy layouts', async t => {
+  const root = await fixture(t);
+  const cache = createMediaCache({ workspaceRoot: root });
+  const routeA = { provider: 'p', model: 'm' };
+  const routeB = { provider: 'p', model: 'm2' };
+  const targetLanguage = 'Chinese (zh)';
+  let calls = 0;
+  const generate = async ({ prompt }) => { calls++; return `T${calls} ${inputFields(prompt).text}`; };
+  const run = (cacheMatch, overrides = {}) => translateInline({ text: 'Alpha beta', targetLanguage, route: routeA, generate, cache, cacheIdentity: ['p1', 'b1'], cacheMatch, ...overrides });
+  assert.equal(translationPlan({ text: 'Alpha beta', targetLanguage, route: routeA }).keys.length, 1);
+  assert.equal(translationPlan({ text: 'Alpha beta', targetLanguage, route: routeA, cacheMatch: 'prompt' }).keys.length, 2);
+  assert.equal(translationPlan({ text: 'Alpha beta', targetLanguage, route: routeA, cacheMatch: 'language' }).keys.length, 3);
+  assert.equal(await run('strict'), 'T1 Alpha beta');
+  assert.equal(await run('strict', { route: routeB }), 'T2 Alpha beta');
+  // The prompt layout ignores the model route; both requests were generated.
+  assert.equal(await run('prompt', { cacheIdentity: ['p2', 'b2'] }), 'T3 Alpha beta');
+  assert.equal(await run('prompt', { cacheIdentity: ['p2', 'b2'], route: routeB }), 'T3 Alpha beta');
+  assert.equal(calls, 3);
+  // The language layout reuses the prompt-layout entry and ignores the prompt.
+  assert.equal(await run('language', { cacheIdentity: ['p2', 'b2'], route: routeB }), 'T3 Alpha beta');
+  assert.equal(await run('language', { cacheIdentity: ['p1', 'b1'], route: routeB }), 'T2 Alpha beta');
+  assert.equal(calls, 3);
+  assert.equal(await run('prompt', { cacheIdentity: ['p2', 'b2'], route: routeB, prompt: 'Be brief.' }), 'T4 Alpha beta');
+  assert.equal(await run('language', { cacheIdentity: ['p2', 'b2'], route: routeB, prompt: 'Totally different.' }), 'T4 Alpha beta');
+  assert.equal(calls, 4);
+  // Strict matching reads only its exact layout, so it regenerates.
+  assert.equal(await run('strict', { cacheIdentity: ['p2', 'b2'], route: routeB }), 'T5 Alpha beta');
+  assert.equal(calls, 5);
+});
+
+test('forced translation overwrites only on success and bypasses coalescing', async t => {
+  const root = await fixture(t);
+  const cache = createMediaCache({ workspaceRoot: root });
+  const base = { text: 'Alpha beta', targetLanguage: 'en', route: 'r', cache, cacheIdentity: ['p1', 'b1'] };
+  let calls = 0;
+  assert.equal(await translateInline({ ...base, generate: async () => { calls++; return 'first'; } }), 'first');
+  assert.equal(await translateInline({ ...base, generate: async () => { calls++; return 'second'; }, force: true }), 'second');
+  assert.equal(calls, 2);
+  assert.equal(await translateInline({ ...base, generate: () => assert.fail('cached value must be reused') }), 'second');
+  // A failed forced generation leaves the previous entry untouched.
+  await assert.rejects(translateInline({ ...base, force: true, generate: async () => { throw new Error('model failed'); } }), /Media model generation failed/);
+  assert.equal(await translateInline({ ...base, generate: () => assert.fail('previous value must survive') }), 'second');
+  const pending = [];
+  const slow = () => new Promise(resolve => { pending.push(resolve); });
+  const first = translateInline({ ...base, force: true, generate: async () => { await slow(); return 'one'; } });
+  const second = translateInline({ ...base, force: true, generate: async () => { await slow(); return 'two'; } });
+  while (pending.length < 2) await new Promise(resolve => setImmediate(resolve));
+  pending[0]('one');
+  pending[1]('two');
+  assert.deepEqual((await Promise.all([first, second])).sort(), ['one', 'two']);
+});
+
+test('readMany resolves several keys with one scan and falls back to legacy entries', async t => {
+  const root = await fixture(t);
+  const cache = createMediaCache({ workspaceRoot: root });
+  assert.deepEqual(await cache.readMany('translation', []), []);
+  assert.deepEqual(await cache.readMany('translation', ['missing']), [undefined]);
+  await cache.write('translation', 'grouped', 'A', { group: 'paper-a' });
+  await cache.write('translation', 'legacy', 'B');
+  const values = await cache.readMany('translation', ['grouped', 'legacy', 'missing'], { group: 'paper-a' });
+  assert.deepEqual(values.map(value => value?.toString()), ['A', 'B', undefined]);
+  const scoped = await cache.readMany('translation', [{ key: 'legacy', group: 'paper-b' }, { key: 'grouped', group: 'paper-b' }]);
+  assert.deepEqual(scoped.map(value => value?.toString()), ['B', undefined]);
+});
+
+test('paper cache entries use their own limits and are evicted least-recently-used', async t => {
+  const root = await fixture(t);
+  const first = Buffer.from('first paper html');
+  const second = Buffer.from('second paper html');
+  const cache = createMediaCache({ workspaceRoot: root, paperMaxBytes: first.length + second.length - 1, paperFileMaxBytes: 1024 });
+  assert.equal(await cache.write('paper', 'p1', first), true);
+  assert.deepEqual(await cache.read('paper', 'p1'), first);
+  assert.equal(await cache.write('paper', 'p2', second), true);
+  assert.equal(await cache.read('paper', 'p1'), undefined);
+  assert.deepEqual(await cache.read('paper', 'p2'), second);
+  assert.equal(await cache.write('paper', 'huge', Buffer.alloc(1025)), false);
+});
+
+
