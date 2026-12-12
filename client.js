@@ -1413,7 +1413,7 @@ ${Array.from({ length: 38 }, (_, index) => `.dsh-arxiv-layout:has(.dsh-arxiv-cen
     }
 
     return {
-      inject: ['slots', 'locale', 'sidebarRight', 'remote', 'remote.session'],
+      inject: ['slots', 'locale', 'sidebarRight', 'remote', 'remote.models'],
       apply(ctx) {
         for (const [language, dictionary] of Object.entries(COPY)) ctx.effect(() => ctx.locale.register(NS, language, dictionary))
         const t = ctx.locale.bind(NS)
@@ -1422,7 +1422,7 @@ ${Array.from({ length: 38 }, (_, index) => `.dsh-arxiv-layout:has(.dsh-arxiv-cen
         // Use the same established RPC as the composer. Reloading this browser
         // bundle does not imply that a linked reader Host module was reloaded.
         async function loadModelCatalog() {
-          const result = await ctx.remote.session.modelCatalog()
+          const result = await ctx.remote.models.catalog()
           if (!result.ok) throw new Error('model_catalog_failed')
           const failedProviders = result.value.failures.map(failure => failure.id)
           const providers = result.value.groups.map(group => ({

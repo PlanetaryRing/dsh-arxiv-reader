@@ -59,7 +59,7 @@ test('translation picker projects only usable routes from the shared GUI catalog
   const model = { id: 'acme/translate', name: 'Writer', reasoning: { efforts: [] } }
   const group = id => ({ id, name: `Name ${id}`, models: [model] })
   let catalog = { groups: ['sdk-private', 'deepseek-official', 'deepseek-account', 'second'].map(group), failures: [{ id: 'broken', name: 'Broken', message: 'private provider exception' }] }
-  ctx.get = key => key === 'sessionController' ? { modelCatalog: async () => catalog } : undefined
+  ctx.get = key => key === 'modelController' ? { catalog: async () => catalog } : undefined
   const service = createReaderService(ctx, {})
   const list = () => service.dispatch({ action: 'list_translation_models' }, allow)
   assert.deepEqual(await list(), { providers: ['deepseek-account', 'deepseek-official', 'sdk-private', 'second'].map(id => ({ id, name: `Name ${id}`, models: [{ id: 'acme/translate', name: 'Writer' }] })) })
@@ -79,7 +79,7 @@ test('save validates only new translation routes and does not mutate the convers
   ctx.fiber = { entry: {} }
   const originalGet = ctx.get
   ctx.get = key => key === 'configEditor' ? { edit: async (_entry, fn) => { stored = fn(stored); writes++ } }
-    : key === 'sessionController' ? { modelCatalog: async () => { lookups++; return catalog } } : originalGet(key)
+    : key === 'modelController' ? { catalog: async () => { lookups++; return catalog } } : originalGet(key)
   const routes = []
   const service = createReaderService(ctx, stored, { generate: async (_ctx, { route }) => { routes.push(route); return 'Translated' } })
   const save = settings => service.dispatch({ action: 'save_settings', settings }, allow)

@@ -7,16 +7,16 @@ import vm from 'node:vm'
 // rendering the settings form, or a reader Host that knows a catalog action.
 const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
 const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
-function settingsCatalogReader(modelCatalog) {
+function settingsCatalogReader(catalog) {
   let client, loadCatalog
   const scope = { window: { __ModuleLoader__: { load: definition => { client = definition } } } }
   vm.runInNewContext(source, scope)
   const plugin = client.factory(() => ({ Component: class {}, createElement(_type, props) {
     if (props?.loadModelCatalog) loadCatalog = props.loadModelCatalog
   } }))
-  assert.ok(plugin.inject.includes('remote.session'))
+  assert.ok(plugin.inject.includes('remote.models'))
   plugin.apply({
-    remote: { session: { modelCatalog } }, locale: { bind: () => key => key }, effect() {},
+    remote: { models: { catalog } }, locale: { bind: () => key => key }, effect() {},
     slots: {
       inject(name, register) { if (name === 'settings.section') register() },
       register(_spec, entry) { entry({ t: key => key }) },
@@ -25,8 +25,8 @@ function settingsCatalogReader(modelCatalog) {
   return loadCatalog
 }
 
-test('settings uses the native session catalog even when the reader Host has no listing action', async () => {
-  for (const name of ['@deepseek-ai/dsh-api-remotes', '@deepseek-ai/dsh-api-session-controller']) assert.ok(manifest.dsh.client.inject.includes(name))
+test('settings loads and refreshes the DSH 0.3 model catalog without a session', async () => {
+  for (const name of ['@deepseek-ai/dsh-api-remotes', '@deepseek-ai/dsh-api-settings-controller']) assert.ok(manifest.dsh.client.inject.includes(name))
   const groups = [{ id: 'provider', name: 'Provider', models: [{ id: 'vendor/one', name: 'One' }] }]
   let calls = 0
   const load = settingsCatalogReader(async (...args) => {

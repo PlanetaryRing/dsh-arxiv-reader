@@ -75,7 +75,9 @@ function routeOf(value, agent, ctx) {
 // Do not return defaults, reasoning metadata, adapter errors or connection details.
 async function translationModelCatalog(ctx, signal, selectedProvider) {
   try {
-    const catalog = await ctx.get('sessionController').modelCatalog()
+    const controller = ctx.get('modelController')
+    if (!controller) throw new Error('modelController unavailable')
+    const catalog = await controller.catalog()
     signal.throwIfAborted()
     const providers = catalog.groups.map(group => ({
       id: group.id, name: group.name,

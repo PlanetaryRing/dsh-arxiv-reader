@@ -1,5 +1,7 @@
 # arXiv 论文阅读模式 / arXiv paper reader
 
+**DSH Web 版本要求 / Required DSH Web version:** `^0.3.0-alpha.1`
+
 这是 DSH Web 的本地插件，不修改 DSH 源码或 Web 构建。选择新建会话时的 **arXiv 论文阅读模式**。左侧保留 DSH 原侧栏；论文阅读器位于中央，同一会话的原生聊天正文和输入框在右侧，原生会话头部保留在上方。可拖动阅读区和对话之间的分隔线，或用「收起对话」专注阅读。窄窗口中两区上下排列。切换论文标签不会切换会话。不要在已有会话上选这个预设；DSH 自己的预设选择器仍允许改变尚无消息的空白草稿。
 
 - 输入 arXiv ID 或 `https://arxiv.org/abs/…`、`/html/…`、`/pdf/…`。插件只读取 canonical HTML；没有 HTML 时可以在原站打开 PDF，不解析 PDF。同一论文的 HTML 会压缩缓存在工作区 `.dsh-arxiv-reader/paper`，再次打开不再联网；带版本号的地址长期复用，不带版本号的地址 7 天后重新拉取，缓存按 LRU 限制在 256 MiB，只读或无工作区时不写缓存。要清空论文缓存，删除该 `paper` 目录即可。
