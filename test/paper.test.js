@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { fetchPaper, normalizeArxivInput, PaperError, parsePaperHtml } from '../paper.js';
+import { fetchPaper, imageSource, normalizeArxivInput, PaperError, parsePaperHtml } from '../paper.js';
 
 const ID = '2401.01234';
 const VERSION = `${ID}v2`;
@@ -132,6 +132,90 @@ test('retains display math, captions, same-paper images, table spans and list/qu
   assert.equal(table.caption[0].text, 'Table 1.');
   assert.deepEqual(quote.inlines, [{ type: 'text', text: 'Line one.' }, { type: 'break' }, { type: 'text', text: 'Line two.' }]);
   assert.equal(pre.inlines[0].text, '  a\n    b');
+});
+
+test('arXiv SVG objects become image data in figures and standalone without rendering fallback markup', () => {
+  const id = '2505.09388v1';
+  const root = `https://arxiv.org/html/${id}`;
+  const html = `<article><h1>Qwen3</h1>
+    <figure id="F1" class="ltx_figure"><object type="image/svg+xml" data="${id}/posttrain_pipeline.svg"
+      class="ltx_graphics" width="476" height="189" style="aspect-ratio:476/189;" onload="EVIL"></object>
+      <figcaption>Pipeline <img src="legend.png" alt="legend"></figcaption></figure>
+    <object id="F2" type="IMAGE/SVG+XML" data="diagram.svg" aria-label="Network" width="40px" height="-10">
+      <a href="https://evil.example"><img src="fallback.png" alt="Duplicate"></a><script>EVIL</script>
+    </object>
+    <figure><span><object type="image/svg+xml" data="nested.svg"><img src="fallback.jpg" alt="Diagram"></object></span>
+      <picture><img src="map.png" width="50%" height="31" alt="Map"></picture></figure>
+    <p> <img id="standalone" src="lone.png"> </p></article>`;
+  const [first, second, third, fourth] = parsePaperHtml(html, id).sections[0].blocks;
+  assert.deepEqual(first, {
+    id: 'F1', type: 'figure', images: [{ src: `${root}/posttrain_pipeline.svg`, alt: '', width: 476, height: 189 }],
+    caption: [{ type: 'text', text: 'Pipeline ' }, { type: 'image', src: `${root}/legend.png`, alt: 'legend' }],
+  });
+  assert.deepEqual(second, { id: 'F2', type: 'figure', images: [{ src: `${root}/diagram.svg`, alt: 'Network', width: 40 }], caption: [] });
+  assert.deepEqual(third.images, [{ src: `${root}/nested.svg`, alt: 'Diagram' }, { src: `${root}/map.png`, alt: 'Map', height: 31 }]);
+  assert.deepEqual(fourth, { id: 'standalone', type: 'figure', images: [{ src: `${root}/lone.png`, alt: '' }], caption: [] });
+});
+
+test('preserves inline image order, alt text, links and table cells without splitting prose', () => {
+  const html = `<article><h1>Report <img src="badge.png" alt="v3"></h1>
+    <p id="intro">A <img src="lead.png" alt="icon"> B <a href="#results"><strong><span>
+      <object type="image/svg+xml" data="${VERSION}/github-logo.svg" width="15" height="15" title="GitHub"></object>
+    </span></strong></a> C</p>
+    <figure class="ltx_table"><table id="results"><tr>
+      <td><picture><source srcset="https://evil.example/img.png"><img src="cell.png" alt="Score"></picture></td>
+      <td><p>test<object type="image/svg+xml" data="chart.svg">Chart</object></p></td>
+    </tr></table><figcaption>Results</figcaption></figure>
+    <p><span><img src="https://evil.example/x.png" alt="unavailable"></span></p></article>`;
+  const paper = parsePaperHtml(html, VERSION);
+  assert.equal(paper.title, 'Report v3');
+  const [intro, table, fallback] = paper.sections[0].blocks;
+  assert.equal(intro.id, 'intro');
+  assert.deepEqual(intro.inlines.map(t => t.type), ['text', 'image', 'text', 'link', 'text']);
+  assert.deepEqual(intro.inlines[1], { type: 'image', src: `${paper.htmlUrl}/lead.png`, alt: 'icon' });
+  assert.equal(intro.inlines[3].href, '#results');
+  assert.deepEqual(tokens(intro.inlines[3].children).filter(t => t.type === 'image'), [
+    { type: 'image', src: `${paper.htmlUrl}/github-logo.svg`, alt: 'GitHub', width: 15, height: 15 },
+  ]);
+  assert.deepEqual(table.rows[0][0].inlines, [{ type: 'image', src: `${paper.htmlUrl}/cell.png`, alt: 'Score' }]);
+  assert.deepEqual(table.rows[0][1].inlines, [{ type: 'text', text: 'test' }, { type: 'image', src: `${paper.htmlUrl}/chart.svg`, alt: 'Chart' }]);
+  assert.deepEqual(fallback.inlines, [{ type: 'text', text: 'unavailable' }]);
+  assert.doesNotMatch(JSON.stringify(paper), /evil\.example/);
+});
+
+test('object fallback content, hidden images, active types, data and inline SVG stay excluded', () => {
+  const html = `<article><h1>Safe</h1><figure>
+    <object type="text/html" data="EVIL.svg"><img src="EVIL.png"><figcaption>EVIL</figcaption></object>
+    <object data="EVIL.svg"><span>EVIL</span></object>
+    <object type="image/svg+xml" data="EVIL.png"></object>
+    <object type="image/svg+xml" data="https://evil.example/x.svg"><img src="EVIL.png"></object>
+    <object type="image/svg+xml" data="data:image/svg+xml,EVIL"></object>
+    <object type="image/svg+xml" hidden data="EVIL.svg"></object>
+    <span style="display: none !important"><object type="image/svg+xml" data="EVIL.svg"></object></span>
+    <svg><text>EVIL</text><foreignObject><img src="EVIL.png"></foreignObject></svg>
+    <figcaption>Safe</figcaption></figure>
+    <object type="image/svg+xml" data="javascript:EVIL"><article class="ltx_document">EVIL</article></object>
+    <p>Safe<object type="application/pdf" data="EVIL.svg"><img src="EVIL.png"></object>
+      <span aria-hidden="true"><img src="EVIL.png"></span><img hidden src="EVIL.png" alt="EVIL"></p></article>`;
+  const paper = parsePaperHtml(html, VERSION);
+  assert.deepEqual(paper.sections[0].blocks[0].images, []);
+  assert.deepEqual(paper.sections[0].blocks[0].caption, [{ type: 'text', text: 'Safe' }]);
+  assert.doesNotMatch(JSON.stringify(paper), /evil|object|javascript|data:image|"src"/iu);
+});
+
+test('imageSource accepts canonical same-paper images but rejects traversal, forged paths and versions', () => {
+  const ref = normalizeArxivInput('2412.19437v1');
+  const expected = `${ref.htmlUrl}/dsv3_performance.svg`;
+  for (const value of ['dsv3_performance.svg', `./${ref.id}/dsv3_performance.svg`, `/html/${ref.id}/dsv3_performance.svg`, expected]) {
+    assert.equal(imageSource(value, ref), expected);
+  }
+  for (const value of [null, {}, 'javascript:bad', 'data:image/svg+xml,bad', 'blob:bad', 'file:///a.svg', 'a.exe',
+    `https://arxiv.org:443/html/${ref.id}/a.svg`, `https://user@arxiv.org/html/${ref.id}/a.svg`,
+    `//arxiv.org/html/${ref.id}/a.svg`, `${ref.htmlUrl}/x.svg?`, `${ref.htmlUrl}/x.svg#`,
+    '2505.09388v1/dsv3.svg', '2412.19437v2/a.svg', '/html/2412.19437/x.svg',
+    'sub/../a.svg', 'sub/.%2E/a.svg', `../${ref.id}/a.svg`, 'bad%2fg.svg', 'bad%255cg.svg', 'bad%00g.svg']) {
+    assert.equal(imageSource(value, ref), '', String(value));
+  }
 });
 
 test('drops active markup, attributes, site chrome, credentials, image lookalikes and foreign resources', () => {

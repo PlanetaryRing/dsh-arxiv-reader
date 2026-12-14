@@ -564,6 +564,31 @@ test('readMany resolves several keys with one scan and falls back to legacy entr
   assert.deepEqual(scoped.map(value => value?.toString()), ['B', undefined]);
 });
 
+test('image LRU and per-file limits are independent of paper, translation and audio caches', async t => {
+  const root = await fixture(t);
+  const cache = createMediaCache({ workspaceRoot: root, imageMaxBytes: 6, imageFileMaxBytes: 3 });
+  assert.equal(await cache.write('image', 'too-big', 'abcd'), false);
+  await cache.write('paper', 'html', 'cached');
+  await cache.write('image', 'a', 'one');
+  await cache.write('image', 'b', 'two');
+  assert.equal((await cache.read('image', 'a')).toString(), 'one');
+  await cache.write('image', 'c', 'new');
+  await cache.clearTranslations();
+  await cache.clearAudio();
+  assert.equal(await cache.read('image', 'b'), undefined);
+  assert.equal((await cache.read('image', 'a')).toString(), 'one');
+  assert.equal((await cache.read('image', 'c')).toString(), 'new');
+  assert.equal((await cache.read('paper', 'html')).toString(), 'cached');
+});
+
+test('inline graphics survive translation without exposing image URLs to the model', async () => {
+  const image = { type: 'image', src: 'https://arxiv.org/html/2505.09388v1/modelscope-logo.png', alt: 'example', width: 21, height: 12 };
+  const tokens = [{ type: 'text', text: 'See ' }, { type: 'strong', children: [image] }];
+  const plan = translationPlan({ tokens, targetLanguage: 'zh', route: 'test' });
+  assert.doesNotMatch(plan.request, /arxiv\.org|modelscope-logo|example/u);
+  assert.deepEqual(plan.restore(plan.template.input.replace('See', '见')), [{ type: 'text', text: '见 ' }, tokens[1]]);
+});
+
 test('paper cache entries use their own limits and are evicted least-recently-used', async t => {
   const root = await fixture(t);
   const first = Buffer.from('first paper html');
@@ -576,5 +601,4 @@ test('paper cache entries use their own limits and are evicted least-recently-us
   assert.deepEqual(await cache.read('paper', 'p2'), second);
   assert.equal(await cache.write('paper', 'huge', Buffer.alloc(1025)), false);
 });
-
 

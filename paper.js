@@ -200,21 +200,29 @@ const text = (value) => value.replace(/\s+/gu, ' ').trim();
 const SKIP = new Set(['script', 'style', 'template', 'noscript', 'iframe', 'frame', 'frameset', 'embed', 'object',
   'form', 'textarea', 'input', 'button', 'select', 'option', 'link', 'meta', 'base', 'canvas', 'audio', 'video', 'nav']);
 const WRAPPERS = new Set(['article', 'main', 'section', 'aside', 'header', 'footer', 'div', 'address', 'details', 'summary', 'center', 'dd', 'dt']);
-const BLOCK_TAGS = new Set(['p', 'figure', 'img', 'figcaption', 'table', 'ol', 'ul', 'pre', 'blockquote', 'dl', 'picture']);
+const BLOCK_TAGS = new Set(['p', 'figure', 'figcaption', 'table', 'ol', 'ul', 'pre', 'blockquote', 'dl']);
+const IMAGE_TAGS = new Set(['img', 'object', 'picture']);
 const INTERNAL_CHROME = new Set(['ltx_page_header', 'ltx_page_footer', 'ltx_page_navbar', 'ltx_page_logo', 'ltx_page_menu', 'ltx_TOC', 'ltx_tag_item']);
-const ignored = (node) => Boolean(tag(node)) && (SKIP.has(tag(node))
+// Only content walkers can see an SVG object, and only as an image leaf. Its
+// fallback DOM must not contribute headings, captions, links or a second image.
+const svgObject = node => tag(node) === 'object' && node.namespaceURI === HTML_NS
+  && attr(node, 'type').trim().toLowerCase() === 'image/svg+xml';
+const ignored = (node, allowImage = false) => Boolean(tag(node)) && ((SKIP.has(tag(node)) && !(allowImage && svgObject(node)))
   || (node.namespaceURI !== HTML_NS && node.namespaceURI !== MATH_NS)
-  || attr(node, 'class').split(/\s+/u).some((name) => INTERNAL_CHROME.has(name)) || node.attrs?.some((a) => a.name === 'hidden'));
+  || attr(node, 'class').split(/\s+/u).some((name) => INTERNAL_CHROME.has(name)) || node.attrs?.some((a) => a.name === 'hidden')
+  || attr(node, 'aria-hidden').trim().toLowerCase() === 'true'
+  || /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\s*(?:!important\s*)?(?:;|$)/iu.test(attr(node, 'style')));
 
-// Iterative descendant walk, so selecting the document or an equation never depends on the JS stack.
+// Walk iteratively; only the raw node-count pass (prune === null) descends into objects.
 function* descendants(root, prune = ignored) {
   const stack = [kids(root)[Symbol.iterator]()];
   while (stack.length) {
     const next = stack.at(-1).next();
     if (next.done) { stack.pop(); continue; }
     const node = next.value;
-    if (prune(node)) continue;
+    if (prune?.(node)) continue;
     yield node;
+    if (prune && tag(node) === 'object') continue;
     const nodes = kids(node);
     if (nodes.length) stack.push(nodes[Symbol.iterator]());
   }
@@ -255,17 +263,19 @@ function linkHref(value, ref) {
 
 const RESOURCE_PATH = /^\/html\/((?:[a-z][a-z0-9.-]*\/)?[0-9][0-9.v]*)\/(.+)$/iu;
 
-function imageSource(value, ref) {
-  if (!value || value.length > 4096 || CONTROLS.test(value)) return '';
+export function imageSource(value, ref) {
+  if (typeof value !== 'string' || !value || value.length > 4096 || CONTROLS.test(value)) return '';
   const trimmed = value.trim();
-  if (!trimmed || trimmed.startsWith('//') || (trimmed.includes(':') && !trimmed.startsWith(`${ORIGIN}/`))) return '';
+  if (!trimmed || /[?#]/u.test(trimmed) || (trimmed.includes(':') && !trimmed.startsWith(`${ORIGIN}/`))) return '';
   try {
     const cleanRelative = trimmed.replace(/^(?:\.\/)+/u, '');
+    // Reject traversal before URL normalizes away literal or encoded dot segments.
+    if (cleanRelative.startsWith('//') || /(?:^|\/)(?:\.|%2e){1,2}(?:\/|$)/iu.test(cleanRelative)) return '';
     const prefixedResource = !cleanRelative.startsWith('/') && RESOURCE_PATH.exec(`/html/${cleanRelative}`);
     // Real arXiv pages use src="2401.01234v2/figures/name.png", including on an unversioned page.
     const url = prefixedResource && splitId(prefixedResource[1])
       ? new URL(`/html/${cleanRelative}`, ORIGIN)
-      : new URL(trimmed, `${ref.htmlUrl}/`);
+      : new URL(trimmed, `${ORIGIN}/html/${ref.id}/`);
     if (url.origin !== ORIGIN || url.username || url.password || url.search || url.hash) return '';
     const match = RESOURCE_PATH.exec(url.pathname);
     const sourcePaper = match && splitId(match[1]);
@@ -274,6 +284,23 @@ function imageSource(value, ref) {
     if (segments.some((part) => !part || part === '.' || part === '..' || CONTROLS.test(part) || /[/#?%]/u.test(part))) return '';
     return /\.(?:png|jpe?g|webp|gif|svg|avif)$/iu.test(segments.at(-1)) ? url.href : '';
   } catch { return ''; }
+}
+
+function imageData(node, ref) {
+  const object = svgObject(node);
+  const src = imageSource(attr(node, object ? 'data' : 'src'), ref);
+  if (!src || (object && !/\.svg$/iu.test(src))) return null;
+  let alt = attr(node, 'alt') || attr(node, 'aria-label') || attr(node, 'title');
+  if (object && !alt) {
+    const fallback = first(node, child => tag(child) === 'img' && attr(child, 'alt'));
+    alt = attr(fallback, 'alt') || readableText(node);
+  }
+  const image = { src, alt: text(alt).slice(0, 1024) };
+  for (const key of ['width', 'height']) {
+    const match = /^([1-9][0-9]{0,4})(?:px)?$/iu.exec(attr(node, key).trim());
+    if (match) image[key] = Number(match[1]);
+  }
+  return image;
 }
 
 const MATH_TAGS = new Set(['math', 'mrow', 'mi', 'mn', 'mo', 'mtext', 'ms', 'mspace', 'msqrt', 'mroot', 'mfrac',
@@ -326,13 +353,14 @@ function inlineClass(node) {
 function addInline(node, output, ref, depth = 0, markBlocks = false) {
   if (depth > MAX_DEPTH) throw new PaperError('invalid_html', 'The arXiv paper contains excessively nested markup.');
   if (node.nodeName === '#text') { output.push({ type: 'text', text: node.value }); return; }
-  if (ignored(node) || !tag(node)) return;
+  if (ignored(node, true) || !tag(node)) return;
   if (tag(node) === 'math' && node.namespaceURI === MATH_NS) { output.push(mathValue(node)); return; }
   if (node.namespaceURI !== HTML_NS) return;
   if (tag(node) === 'br') { output.push({ type: 'break' }); return; }
-  if (tag(node) === 'img') {
-    const alt = attr(node, 'alt');
-    if (alt) output.push({ type: 'text', text: alt });
+  if (tag(node) === 'img' || svgObject(node)) {
+    const image = imageData(node, ref);
+    if (image) output.push({ type: 'image', ...image });
+    else if (tag(node) === 'img' && attr(node, 'alt')) output.push({ type: 'text', text: attr(node, 'alt') });
     return;
   }
   const href = tag(node) === 'a' ? linkHref(attr(node, 'href'), ref) : '';
@@ -389,7 +417,7 @@ function inlinesOf(node, ref, { preserveWhitespace = false, markBlocks = false }
 }
 
 function plainInlines(inlines) {
-  return inlines.map((item) => item.children ? plainInlines(item.children) : item.text ?? (item.type === 'break' ? ' ' : '')).join('');
+  return inlines.map((item) => item.children ? plainInlines(item.children) : item.text ?? item.alt ?? (item.type === 'break' ? ' ' : '')).join('');
 }
 
 function headingLevel(node) {
@@ -422,7 +450,7 @@ export function parsePaperHtml(html, input) {
     }
   }
   let nodeCount = 0;
-  for (const node of descendants(doc, () => false)) {
+  for (const node of descendants(doc, null)) {
     if (++nodeCount > MAX_NODES) throw new PaperError('invalid_html', 'The arXiv paper contains too many nodes.');
   }
   const article = first(doc, (node) => tag(node) !== 'body' && css(node, 'ltx_document')) ?? first(doc, (node) => tag(node) === 'article');
@@ -440,7 +468,7 @@ export function parsePaperHtml(html, input) {
   }
 
   const reserved = new Set();
-  for (const node of descendants(root)) if (ID.test(attr(node, 'id'))) reserved.add(attr(node, 'id'));
+  for (const node of descendants(root, child => ignored(child, true))) if (ID.test(attr(node, 'id'))) reserved.add(attr(node, 'id'));
   const used = new Set();
   const aliases = new Map();
   let sequence = 0;
@@ -471,16 +499,18 @@ export function parsePaperHtml(html, input) {
   }
 
   function toFigure(node) {
-    const captionNode = first(node, (child) => tag(child) === 'figcaption' || css(child, 'ltx_caption'));
-    const tableNode = first(node, (child) => tag(child) === 'table');
+    const single = tag(node) === 'img' || svgObject(node);
+    const isCaption = child => tag(child) === 'figcaption' || css(child, 'ltx_caption');
+    const captionNode = single ? undefined : kids(node).find(child => isCaption(child) && !ignored(child)) ?? first(node, isCaption);
+    const tableNode = single ? undefined : first(node, (child) => tag(child) === 'table');
     if (tableNode && css(node, 'ltx_table')) return toTable(tableNode, node, captionNode);
     const images = [];
-    const addImage = (image) => {
-      const src = imageSource(attr(image, 'src'), ref);
-      if (src) images.push({ src, alt: text(attr(image, 'alt')).slice(0, 1024) });
-    };
-    if (tag(node) === 'img') addImage(node);
-    else for (const child of descendants(node)) if (tag(child) === 'img') addImage(child);
+    const content = single ? [node] : descendants(node, child => child === captionNode || ignored(child, true));
+    for (const child of content) {
+      if (tag(child) !== 'img' && !svgObject(child)) continue;
+      const image = imageData(child, ref);
+      if (image) images.push(image);
+    }
     const caption = captionNode ? inlinesOf(captionNode, ref, { markBlocks: true }) : [];
     if (images.length || caption.length) return { id: allocate('figure', node, captionNode), type: 'figure', images, caption };
     const alt = tag(node) === 'img' ? text(attr(node, 'alt')) : '';
@@ -555,7 +585,7 @@ export function parsePaperHtml(html, input) {
       emit(block);
     };
     for (const node of kids(container)) {
-      if (node === titleNode || ignored(node)) continue;
+      if (node === titleNode || ignored(node, true)) continue;
       const name = tag(node);
       const level = headingLevel(node);
       if (level !== null) {
@@ -569,20 +599,25 @@ export function parsePaperHtml(html, input) {
         }
         continue;
       }
-      if (BLOCK_TAGS.has(name) || WRAPPERS.has(name) || isEquation(node)
+      if (BLOCK_TAGS.has(name) || IMAGE_TAGS.has(name) || WRAPPERS.has(name) || isEquation(node)
           || (name === 'math' && attr(node, 'display') === 'block')) {
         flush();
         let block = null;
-        if ((isEquation(node) || name === 'math') && displayMath(node, emitChild)) continue;
-        if (name === 'figure' || name === 'img' || name === 'picture' || css(node, 'ltx_figure')) block = toFigure(node);
+        if (!IMAGE_TAGS.has(name) && (isEquation(node) || name === 'math') && displayMath(node, emitChild)) continue;
+        if (name === 'figure' || IMAGE_TAGS.has(name) || css(node, 'ltx_figure')) block = toFigure(node);
         else if (name === 'table') block = toTable(node);
         else if (name === 'ul' || name === 'ol') block = asList(node, depth);
         else if (name === 'pre') block = paragraph(node, 'pre');
         else if (name === 'blockquote') block = paragraph(node, 'quote');
         else if (name === 'p' && kids(node).every((child) => !BLOCK_TAGS.has(tag(child)) && !WRAPPERS.has(tag(child))
             && !(tag(child) === 'math' && attr(child, 'display') === 'block'))) {
-          const inlines = inlinesOf(node, ref);
-          if (inlines.length) block = { id: allocate('paragraph', node, source), type: 'paragraph', inlines };
+          // Keep a standalone picture as a figure; only mixed prose needs inline tokens.
+          const content = kids(node).filter(child => child.nodeName === '#text' ? child.value.trim() : tag(child) && !ignored(child, true));
+          if (content.length === 1 && IMAGE_TAGS.has(tag(content[0]))) block = toFigure(content[0]);
+          else {
+            const inlines = inlinesOf(node, ref);
+            if (inlines.length) block = { id: allocate('paragraph', node, source), type: 'paragraph', inlines };
+          }
         } else {
           const newScope = (name === 'section' || isAbstract(node) || /(?:^|\s)ltx_(?:chapter|section|subsection|subsubsection|appendix|bibliography)(?:\s|$)/u.test(attr(node, 'class')))
             ? node : scope;

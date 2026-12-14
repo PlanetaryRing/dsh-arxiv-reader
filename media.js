@@ -11,10 +11,11 @@ export const DEFAULT_TTS_SEGMENT_CHARS = 2_000;
 export const DEFAULT_AUDIO_CACHE_BYTES = 512 * 1024 * 1024;
 export const DEFAULT_TRANSLATION_CACHE_BYTES = 64 * 1024 * 1024;
 export const DEFAULT_PAPER_CACHE_BYTES = 256 * 1024 * 1024;
+export const DEFAULT_IMAGE_CACHE_BYTES = 256 * 1024 * 1024;
 const DEFAULT_AUDIO_FILE_BYTES = 64 * 1024 * 1024;
 const DEFAULT_PAPER_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_MODEL_BYTES = 1024 * 1024;
-const CACHE_KINDS = new Set(['translation', 'script', 'audio', 'paper']);
+const CACHE_KINDS = new Set(['translation', 'script', 'audio', 'paper', 'image']);
 // A translation may be stored grouped by paper (`<groupHash16>-<keyHash64>.bin`)
 // or ungrouped for the legacy per-fragment layout.
 const ENTRY_NAME = /^(?:[0-9a-f]{16}-)?[0-9a-f]{64}\.bin$/;
@@ -96,6 +97,7 @@ const noBlock = fsConstants.O_NONBLOCK || 0;
 export function createMediaCache({ workspaceRoot, cacheRoot = '.dsh-arxiv-reader', audioMaxBytes = DEFAULT_AUDIO_CACHE_BYTES,
   audioFileMaxBytes = DEFAULT_AUDIO_FILE_BYTES, textMaxBytes = MAX_MODEL_BYTES,
   translationMaxBytes = DEFAULT_TRANSLATION_CACHE_BYTES, translationMaxAgeMs = 0,
+  imageMaxBytes = DEFAULT_IMAGE_CACHE_BYTES, imageFileMaxBytes = DEFAULT_PAPER_FILE_BYTES,
   paperMaxBytes = DEFAULT_PAPER_CACHE_BYTES, paperFileMaxBytes = DEFAULT_PAPER_FILE_BYTES } = {}) {
   if (typeof workspaceRoot !== 'string' || !path.isAbsolute(workspaceRoot)) throw new TypeError('An absolute workspaceRoot is required.');
   if (typeof cacheRoot !== 'string' || !cacheRoot) throw new TypeError('Invalid cacheRoot.');
@@ -115,18 +117,20 @@ export function createMediaCache({ workspaceRoot, cacheRoot = '.dsh-arxiv-reader
   integer(translationMaxAgeMs, 'translationMaxAgeMs', 0, Number.MAX_SAFE_INTEGER);
   integer(paperMaxBytes, 'paperMaxBytes', 0);
   integer(paperFileMaxBytes, 'paperFileMaxBytes', 1, 0xffffffff);
+  integer(imageMaxBytes, 'imageMaxBytes', 0);
+  integer(imageFileMaxBytes, 'imageFileMaxBytes', 1, 0xffffffff);
   const maxFor = kind => kind === 'audio' ? Math.min(audioMaxBytes, audioFileMaxBytes)
-    : kind === 'paper' ? paperFileMaxBytes : textMaxBytes;
+    : kind === 'image' ? Math.min(imageMaxBytes, imageFileMaxBytes)
+      : kind === 'paper' ? paperFileMaxBytes : textMaxBytes;
   const limitFor = kind => kind === 'audio' ? audioMaxBytes
     : kind === 'translation' ? translationMaxBytes
-      : kind === 'paper' ? paperMaxBytes : 0;
+      : kind === 'image' ? imageMaxBytes : kind === 'paper' ? paperMaxBytes : 0;
   const joinInflight = coalescer();
   let queue = Promise.resolve();
   let audioGeneration = 0;
   let translationAll = { controller: new AbortController(), epoch: 0 };
   const translationGroups = new Map();
-  let audioUseMs = 0;
-  let translationUseMs = 0;
+  const lastUse = new Map();
   const groupHash = group => hash(String(group)).slice(0, 16);
   function translationState(group) {
     if (group == null) return translationAll;
@@ -140,7 +144,8 @@ export function createMediaCache({ workspaceRoot, cacheRoot = '.dsh-arxiv-reader
   }
   async function touch(handle, kind) {
     // A monotonic stamp keeps LRU order stable even within one millisecond.
-    const stamp = kind === 'audio' ? (audioUseMs = Math.max(Date.now(), audioUseMs + 1)) : (translationUseMs = Math.max(Date.now(), translationUseMs + 1));
+    const stamp = Math.max(Date.now(), (lastUse.get(kind) ?? 0) + 1);
+    lastUse.set(kind, stamp);
     const when = stamp / 1000;
     await handle.utimes(when, when).catch(() => {});
   }
@@ -196,7 +201,7 @@ export function createMediaCache({ workspaceRoot, cacheRoot = '.dsh-arxiv-reader
       if (kind === 'translation' && translationMaxAgeMs > 0 &&
           Date.now() - Number(before.mtimeNs / 1_000_000n) > translationMaxAgeMs) return undefined;
       // Windows requires write-attributes access for futimes; read-only entries remain usable.
-      if (kind === 'audio' || kind === 'translation' || kind === 'paper') handle = await fs.open(file, fsConstants.O_RDWR | noFollow | noBlock).catch(() => undefined);
+      if (limitFor(kind)) handle = await fs.open(file, fsConstants.O_RDWR | noFollow | noBlock).catch(() => undefined);
       handle ??= await fs.open(file, fsConstants.O_RDONLY | noFollow | noBlock);
       const opened = await handle.stat({ bigint: true });
       if (!plainFile(opened) || !sameFile(before, opened) || before.size !== opened.size) return undefined;
@@ -210,13 +215,9 @@ export function createMediaCache({ workspaceRoot, cacheRoot = '.dsh-arxiv-reader
       }
       const after = await handle.stat({ bigint: true });
       if (!plainFile(after) || after.size !== opened.size || after.mtimeNs !== opened.mtimeNs) return undefined;
-      if (kind === 'audio') {
-        if (!validateWav(bytes)) return undefined;
-        await touch(handle, kind);
-      } else if (kind === 'translation' || kind === 'paper') {
-        // Record the access so LRU eviction and TTL use the most recent use.
-        await touch(handle, kind);
-      }
+      if (kind === 'audio' && !validateWav(bytes)) return undefined;
+      // LRU eviction and translation TTL use the most recent access.
+      if (limitFor(kind)) await touch(handle, kind);
       return bytes;
     } catch { return undefined; }
     finally { await handle?.close().catch(() => {}); }
@@ -309,7 +310,7 @@ export function createMediaCache({ workspaceRoot, cacheRoot = '.dsh-arxiv-reader
       if (!plainFile(tempStat) || !sameFile(tempStat, await inspectFile(temporary))) return false;
       await verify(chain);
       await handle.writeFile(bytes);
-      if (kind === 'audio' || kind === 'translation' || kind === 'paper') await touch(handle, kind);
+      if (limitFor(kind)) await touch(handle, kind);
       await handle.sync();
       await handle.close();
       handle = undefined;
@@ -474,7 +475,7 @@ async function generatedText(generate, route, prompt, signal) {
   catch { throw new MediaModelError('output', 'Invalid model output.'); }
 }
 
-const protectedTokens = new Set(['link', 'citation', 'cite', 'math', 'code', 'break']);
+const protectedTokens = new Set(['link', 'citation', 'cite', 'math', 'code', 'break', 'image']);
 const containerTokens = new Set(['em', 'strong', 'sub', 'sup']);
 
 function makeTemplate({ tokens, text, placeholders }) {

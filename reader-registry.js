@@ -8,6 +8,7 @@ export function inlineText(inlines = []) {
   return inlines.map((inline) => {
     if (inline.type === 'math') return ` ${inline.text} `
     if (inline.type === 'break') return '\n'
+    if (inline.type === 'image') return inline.alt ?? ''
     return inline.text ?? inlineText(inline.children)
   }).join('')
 }

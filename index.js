@@ -62,7 +62,13 @@ export function apply(ctx, raw = {}) {
         let input
         try {
           input = await requestJson(req)
-          send(res, 200, await service.dispatch(input, signal))
+          const result = await service.dispatch(input, signal)
+          if (input.action === 'image') {
+            if (res.destroyed || res.writableEnded) return
+            // Binary response only to the same authenticated, script-only POST.
+            res.writeHead(200, { ...HEADERS, 'content-type': result.mime, 'content-length': result.bytes.length,
+              'content-security-policy': "default-src 'none'; sandbox", 'cross-origin-resource-policy': 'same-origin' }).end(result.bytes)
+          } else send(res, 200, result)
         } catch (error) {
           if (cancel.signal.aborted || peer.signal.aborted) return
           if (input?.action === 'speech' && signal.aborted) return send(res, 504, { error: { code: 'speech_timeout', message: 'The audio preparation request timed out or was canceled.' } })

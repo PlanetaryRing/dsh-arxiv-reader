@@ -21,12 +21,16 @@ window.__ModuleLoader__.load({
     Object.assign(COPY.zh, { retryIncomplete: '重试未完成', retryStarted: '正在重试本节未完成的译文。', clearTranslationsFailed: '未能清理工作区的译文缓存。', closeWord: '取消' })
 
     Object.assign(COPY.zh, {
+      imageLoading: '正在加载插图…', imageFailed: '插图未能加载', imageRetry: '重新加载插图', imageSize: '插图超过 12 MiB', imageLink: '打开链接',
+      imageDirect: '正在从 arXiv 加载原图…', imageOpen: '查看原图', imageTimeout: '插图下载超时', imageNetwork: '未能下载插图', imageDecode: '浏览器无法显示这张图',
       preparing: '正在生成朗读稿和音频…', speech_timeout: '准备音频超时。请重试，或换一段较短的文字。', speech_failed: '未能准备音频，请重试或跳到下一段。',
       narration_model_required: '尚未选择可用的朗读稿模型。请在阅读器设置中选择模型，或切换对话模型。', narration_failed: '朗读稿模型调用失败。请检查阅读器设置中的朗读稿模型，或切换对话模型后重试。', narration_auth: '朗读稿模型鉴权失败。请检查所用模型供应商的凭据。', narration_busy: '朗读稿模型达到请求限制，请稍后重试。', narration_quota: '朗读稿模型额度不足，请检查该模型供应商的账户。', narration_timeout: '生成朗读稿超时，请重试或换一段较短的文字。', narration_output: '朗读稿模型没有返回可朗读的纯文本。请重试，或跳到下一段。',
       tts_auth: 'DeepSeek 语音合成的 API Key 无效。请在 DSH「设置 → 模型 → DeepSeek」检查密钥。', tts_forbidden: 'DeepSeek 语音合成拒绝访问（403）。请检查开放平台账户或 API Key 的权限。', tts_balance: 'DeepSeek 语音合成返回 402，请检查开放平台余额。', tts_input: 'DeepSeek 语音合成拒绝了这段文字（400）。请试试下一段。', tts_busy: 'DeepSeek 语音合成繁忙或达到并发限制，请稍后重试。', tts_timeout: 'DeepSeek 语音合成超时，请重试或换一段较短的文字。', tts_network: '无法连接 DeepSeek 语音合成服务，请检查 DSH 服务所在机器的网络。', tts_audio: 'DeepSeek 返回的音频不完整或格式不符，请重试。', tts_failed: 'DeepSeek 语音合成失败，请重试。',
       narration_translation: '这段译文尚不可用，未开始朗读。请重试翻译，或切到原文朗读。', audio_limit: '这段的音频超过长度限制，请跳到下一段。', empty_passage: '这段没有可朗读内容，请跳到下一段。', busy: '阅读器任务正在排队，请稍后重试。',
     })
     Object.assign(COPY.en, {
+      imageLoading: 'Loading figure…', imageFailed: 'Figure unavailable', imageRetry: 'Reload image', imageSize: 'Figure exceeds 12 MiB', imageLink: 'Open link',
+      imageDirect: 'Loading directly from arXiv…', imageOpen: 'View original', imageTimeout: 'Figure download timed out', imageNetwork: 'Could not download figure', imageDecode: 'The browser could not display this image',
       preparing: 'Preparing narration and audio…', speech_timeout: 'Audio preparation timed out. Retry or choose a shorter passage.', speech_failed: 'Could not prepare audio. Retry or skip to the next passage.',
       narration_model_required: 'Choose a narration model in Reader Settings or select a conversation model.', narration_failed: 'The narration model request failed. Check the model in Reader Settings or switch the conversation model.', narration_auth: 'Narration model authentication failed. Check the model provider credentials.', narration_busy: 'The narration model is rate limited. Try again shortly.', narration_quota: 'The narration model has insufficient quota. Check the model provider account.', narration_timeout: 'Generating the narration script timed out. Retry or choose a shorter passage.', narration_output: 'The narration model did not return readable plain text. Retry or skip this passage.',
       tts_auth: 'The DeepSeek TTS API key is invalid. Check Settings → Models → DeepSeek.', tts_forbidden: 'DeepSeek TTS denied access (403). Check your platform account and API key permissions.', tts_balance: 'DeepSeek TTS returned HTTP 402. Check your platform balance.', tts_input: 'DeepSeek TTS rejected this text (400). Try the next passage.', tts_busy: 'DeepSeek TTS is busy or rate limited. Try again shortly.', tts_timeout: 'DeepSeek TTS timed out. Retry or choose a shorter passage.', tts_network: 'Could not connect to DeepSeek TTS. Check the DSH host network.', tts_audio: 'DeepSeek TTS returned incomplete or unsupported audio. Please retry.', tts_failed: 'DeepSeek speech synthesis failed. Please retry.',
@@ -136,7 +140,16 @@ ${Array.from({ length: 38 }, (_, index) => `.dsh-arxiv-layout:has(.dsh-arxiv-cen
 .dsh-arxiv-paper p,.dsh-arxiv-paper figure,.dsh-arxiv-paper pre,.dsh-arxiv-paper blockquote{margin:7px 0 12px}
 .dsh-arxiv-paper ul,.dsh-arxiv-paper ol{padding-inline-start:26px}
 .dsh-arxiv-paper a{color:var(--dsw-alias-brand-primary);text-decoration:underline}
-.dsh-arxiv-paper figure img{display:block;max-width:100%;height:auto;margin-inline:auto}
+.dsh-arxiv-image{display:inline-grid;grid-template-columns:minmax(0,1fr);max-width:100%;vertical-align:middle;place-items:center}
+.dsh-arxiv-image[data-figure]{display:grid;margin:8px auto;min-height:2em}
+.dsh-arxiv-image[data-figure][data-loading]{min-height:6em}
+.dsh-arxiv-image>a{max-width:100%}
+.dsh-arxiv-image img{display:block;max-width:100%;height:auto;background:var(--dsw-static-neutral-00);border-radius:3px}
+.dsh-arxiv-image[data-sized] img{width:100%}
+.dsh-arxiv-image[data-loading]{background:var(--dsw-alias-bg-module-platform);border-radius:5px;color:var(--dsw-alias-label-secondary);font-size:.85em}
+.dsh-arxiv-image[data-loading]>:is(a,img){grid-area:1/1;visibility:hidden}
+.dsh-arxiv-image[data-loading]>.dsh-arxiv-image-status{grid-area:1/1;text-align:center}
+.dsh-arxiv-image-error{display:inline-flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap;color:var(--dsw-alias-label-secondary);font-size:.85em}
 .dsh-arxiv-paper figcaption,.dsh-arxiv-paper caption,.dsh-arxiv-subtle{color:var(--dsw-alias-label-secondary)}
 .dsh-arxiv-paper math[display=block],.dsh-arxiv-tablewrap,.dsh-arxiv-paper pre{overflow:auto;max-width:100%}
 .dsh-arxiv-paper table{border-collapse:collapse;font-size:.93em;min-width:100%;text-align:start}
@@ -191,6 +204,11 @@ ${Array.from({ length: 38 }, (_, index) => `.dsh-arxiv-layout:has(.dsh-arxiv-cen
         headers: { 'content-type': 'application/json', 'x-dsh-arxiv-reader': '1' },
         body: JSON.stringify({ ...args, action }),
       })
+      if (action === 'image' && response.ok) {
+        const blob = await response.blob()
+        if (!/^image\/(?:png|jpeg|gif|webp|avif|svg\+xml)$/u.test(blob.type)) throw new Error('Unexpected image format')
+        return blob
+      }
       const json = await response.json().catch(() => null)
       if (!response.ok || json === null) throw Object.assign(new Error(json?.error?.message ?? 'Reader unavailable'), { code: json?.error?.code ?? 'reader_error', status: response.status })
       return json
@@ -294,21 +312,145 @@ ${Array.from({ length: 38 }, (_, index) => `.dsh-arxiv-layout:has(.dsh-arxiv-cen
       if (!node) return null
       return h(node.tag, { ...node.attrs, key }, node.children.map((child, i) => mathTree(child, `${key}-${i}`)))
     }
-    function inline(tokens = [], sectionJump) {
+    function originalImageUrl(paperId, src) {
+      // Browser fallback must not turn arbitrary translation-cache data into a request.
+      if (typeof src !== 'string' || !src.startsWith(`https://arxiv.org/html/${paperId}/`)) return null
+      try {
+        const url = new URL(src)
+        if (url.href !== src || url.search || url.hash || !/\.(?:png|jpe?g|webp|gif|svg|avif)$/iu.test(url.pathname)) return null
+        return src
+      } catch { return null }
+    }
+
+    // Give the workspace cache a head start. A slow Host and a browser on a
+    // different network can race; never cancel a cache fill just because the
+    // browser got there first. Only report failure once both paths have failed.
+    function imageLoadPlan(original, show, fail) {
+      let current = null, hostError, directFailed = false, done = false
+      function ready(url) {
+        if (done || current === url) return
+        current = url
+        show(url)
+      }
+      function direct() {
+        if (original && !directFailed) ready(original)
+      }
+      function failed(reason) {
+        if (done) return
+        hostError = reason
+        if (['imageTimeout', 'imageNetwork', 'imageDecode'].includes(reason)) direct()
+        if (!original || current !== original || directFailed) {
+          done = true
+          fail(reason)
+        }
+      }
+      function broken(url) {
+        if (done || current !== url) return
+        if (url !== original) return failed('imageDecode')
+        directFailed = true
+        if (hostError) failed(hostError)
+        else ready(null) // The Host is still downloading and may yet succeed.
+      }
+      return { direct, ready, failed, broken, loaded(url) {
+        if (done || current !== url) return false
+        done = true
+        return true
+      } }
+    }
+
+    // SVG stays in an image context, never inline markup or an <object>.
+    function PaperImage({ sessionId, paperId, image, figure, link, t }) {
+      const holder = useRef(null)
+      const original = originalImageUrl(paperId, image.src)
+      const [attempt, setAttempt] = useState(0)
+      const [src, setSrc] = useState(null)
+      const [failure, setFailure] = useState(null)
+      const [loaded, setLoaded] = useState(false)
+      const plan = useMemo(() => imageLoadPlan(original, setSrc, setFailure), [original, attempt])
+      useEffect(() => {
+        if (!src || loaded || failure) return
+        const timeout = setTimeout(() => plan.broken(src), 30_000)
+        return () => clearTimeout(timeout)
+      }, [src, loaded, failure, plan])
+      useEffect(() => {
+        const controller = new AbortController()
+        const { signal } = controller
+        let observer, objectUrl, reader, slow
+        async function load() {
+          observer?.disconnect()
+          if (signal.aborted) return
+          slow = setTimeout(plan.direct, 8000)
+          try {
+            const blob = await request('image', { sessionId, paperId, src: image.src, force: attempt > 0 }, signal)
+            if (signal.aborted) return
+            if (blob.type === 'image/svg+xml') {
+              reader = new FileReader()
+              reader.onload = () => { if (!signal.aborted) plan.ready(reader.result) }
+              reader.onerror = () => { if (!signal.aborted) plan.failed('imageDecode') }
+              reader.readAsDataURL(blob)
+            } else {
+              objectUrl = URL.createObjectURL(blob)
+              plan.ready(objectUrl)
+            }
+          } catch (error) {
+            if (!signal.aborted) plan.failed(error?.code === 'too_large' ? 'imageSize'
+              : error?.code === 'timeout' || error?.status === 504 ? 'imageTimeout'
+                : error?.code === 'network_error' || error instanceof TypeError ? 'imageNetwork' : 'imageFailed')
+          } finally { clearTimeout(slow) }
+        }
+        if (!attempt && typeof IntersectionObserver !== 'undefined') {
+          observer = new IntersectionObserver(entries => {
+            if (entries.some(entry => entry.isIntersecting)) void load()
+          }, { root: holder.current.closest('.dsh-arxiv-scroll'), rootMargin: '500px 0px' })
+          observer.observe(holder.current)
+        } else void load()
+        return () => {
+          observer?.disconnect(); clearTimeout(slow); controller.abort(); reader?.abort()
+          if (objectUrl) URL.revokeObjectURL(objectUrl)
+        }
+      }, [sessionId, paperId, image.src, attempt, plan])
+      const width = Math.min(image.width || 0, 4096)
+      const ratio = image.width / image.height
+      const style = failure ? undefined : { width: width || undefined,
+        aspectRatio: ratio >= 0.1 && ratio <= 20 ? String(ratio) : undefined }
+      const linked = child => link ? h('a', link, child) : child
+      const retry = () => { setSrc(null); setFailure(null); setLoaded(false); setAttempt(value => value + 1) }
+      const openOriginal = original && h('a', { href: original, target: '_blank', rel: 'noopener noreferrer' }, t('imageOpen'))
+      return h('span', { ref: holder, className: 'dsh-arxiv-image', style, 'data-figure': figure ? '' : undefined,
+        'data-sized': width ? '' : undefined, 'data-loading': !failure && !loaded ? '' : undefined },
+        failure ? h('span', { className: 'dsh-arxiv-image-error' }, t(failure), linked(image.alt || (link ? t('imageLink') : null)),
+          failure !== 'imageSize' && h('button', { type: 'button', 'aria-label': t('imageRetry'), onClick: retry }, t('retry')), openOriginal)
+          : src && linked(h('img', { key: src === original ? 'direct' : 'host', src, alt: image.alt || (link ? t('imageLink') : ''),
+            decoding: 'async', referrerPolicy: 'no-referrer', onLoad: () => { if (plan.loaded(src)) setLoaded(true) }, onError: () => plan.broken(src) })),
+        !loaded && !failure && h('span', { className: 'dsh-arxiv-image-status' }, figure
+          ? h(React.Fragment, null, t(src && src === original ? 'imageDirect' : 'imageLoading'), ' ', openOriginal) : '…'))
+    }
+
+    const hasImage = token => token.type === 'image' || token.children?.some(hasImage)
+    function inline(tokens = [], sectionJump, renderImage, hideText = false, link = null) {
       return tokens.map((token, i) => {
+        // Keep images interactive while text waits for translation. A linked
+        // image owns its anchor so its retry button is never nested inside it.
+        if (token.type === 'image') return renderImage(token, i, false, link)
+        if (hideText && !hasImage(token)) return h('span', { key: i, className: 'dsh-arxiv-reserve', 'aria-hidden': true, inert: '' }, inline([token], sectionJump, renderImage))
+        if (link && !hasImage(token)) return h('a', { ...link, key: i }, inline([token], sectionJump, renderImage))
         switch (token.type) {
           case 'text': return token.text
           case 'break': return h('br', { key: i })
           case 'math': return h('span', { key: i, title: token.text }, token.mathml ? mathTree(token.mathml) : h('code', null, token.text))
-          case 'link': return h('a', token.href.startsWith('#')
-            ? { key: i, href: token.href, onClick: (event) => { event.preventDefault(); try { sectionJump(decodeURIComponent(token.href.slice(1))) } catch { /* unmatched anchor */ } } }
-            : { key: i, href: token.href, target: '_blank', rel: 'noopener noreferrer' }, inline(token.children, sectionJump))
-          case 'em': case 'strong': case 'code': case 'sub': case 'sup': return h(token.type, { key: i }, inline(token.children, sectionJump))
+          case 'link': {
+            const attrs = token.href.startsWith('#')
+              ? { href: token.href, onClick: (event) => { event.preventDefault(); try { sectionJump(decodeURIComponent(token.href.slice(1))) } catch { /* unmatched anchor */ } } }
+              : { href: token.href, target: '_blank', rel: 'noopener noreferrer' }
+            return hasImage(token) ? h(React.Fragment, { key: i }, inline(token.children, sectionJump, renderImage, hideText, attrs))
+              : h('a', { ...attrs, key: i }, inline(token.children, sectionJump, renderImage))
+          }
+          case 'em': case 'strong': case 'code': case 'sub': case 'sup': return h(token.type, { key: i }, inline(token.children, sectionJump, renderImage, hideText, link))
           default: return null
         }
       })
     }
-    function textOf(tokens = []) { return tokens.map(x => x.text ?? (x.type === 'break' ? '\n' : textOf(x.children))).join('') }
+    function textOf(tokens = []) { return tokens.map(x => x.text ?? x.alt ?? (x.type === 'break' ? '\n' : textOf(x.children))).join('') }
     const titleBlock = (section) => ({ id: `${section.id}:heading`, type: 'section-title', inlines: [{ type: 'text', text: section.title }] })
     function sectionUnits(section) {
       const units = section.title ? [titleBlock(section)] : []
@@ -1387,7 +1529,7 @@ ${Array.from({ length: 38 }, (_, index) => `.dsh-arxiv-layout:has(.dsh-arxiv-cen
         if (e.key !== undefined && !['Enter', ' '].includes(e.key)) return
         const node = e.target.closest?.('[data-readable]')
         if (!node || !scroll.current?.contains(node)) return
-        if (e.target.closest?.('button')) return
+        if (e.target.closest?.('button,.dsh-arxiv-image a')) return
         e.stopPropagation(); e.preventDefault(); setPick(false); void speak(node.dataset.passage)
       }
       useEffect(() => {
@@ -1425,6 +1567,9 @@ ${Array.from({ length: 38 }, (_, index) => `.dsh-arxiv-layout:has(.dsh-arxiv-cen
       }
       const retranslateIcon = () => h('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true', focusable: 'false' },
         h('path', { d: 'M20 11a8 8 0 1 0-2.4 6.4' }), h('path', { d: 'M20 4v7h-7' }))
+      const renderImage = (image, i, figure, link) => h(PaperImage, {
+        key: `${paper.id}:${i}:${image.src}`, sessionId, paperId: paper.id, image, figure, link, t,
+      })
       function passage(block, heading) {
         const currentTranslation = translated && paper ? translations[transKey(paper.id, lang, block.id)] : null
         const display = currentTranslation?.block ?? block
@@ -1441,15 +1586,19 @@ ${Array.from({ length: 38 }, (_, index) => `.dsh-arxiv-layout:has(.dsh-arxiv-cen
           : h('span', { className: 'dsh-arxiv-subtle' }, t(inFlight.has(block.id) || currentTranslation?.retrying ? 'translating' : 'waiting'))
         // The invisible source reserves the paragraph's dimensions during the
         // view switch; it is neither displayed nor selectable in translation mode.
-        const withPending = (tokens = []) => pending ? h('span', { className: 'dsh-arxiv-pending' },
-          h('span', { 'aria-hidden': true, className: 'dsh-arxiv-reserve', inert: '' }, inline(tokens, () => {})), h('span', { className: 'dsh-arxiv-stub' }, stub)) : inline(tokens, go)
+        const withPending = (tokens = [], cell = false) => {
+          if (!pending) return inline(tokens, go, renderImage)
+          if (tokens.some(hasImage)) return h(React.Fragment, null, !cell && stub, inline(tokens, go, renderImage, true))
+          const reserve = h('span', { 'aria-hidden': true, className: 'dsh-arxiv-reserve', inert: '' }, inline(tokens, go, renderImage))
+          return cell ? reserve : h('span', { className: 'dsh-arxiv-pending' }, reserve, h('span', { className: 'dsh-arxiv-stub' }, stub))
+        }
         let content
         switch (block.type) {
           case 'list': content = h(block.ordered ? 'ol' : 'ul', { key: block.id, start: block.ordered ? block.start : undefined, 'data-paper-anchor': block.id }, block.items.map(item => h('li', { key: item.id, 'data-paper-anchor': item.id }, item.blocks.map(child => passage(child))))); break
-          case 'figure': content = h('figure', attributes, display.images.map((img, i) => h('img', { key: i, src: img.src, alt: img.alt, loading: 'lazy', referrerPolicy: 'no-referrer' })), display.caption.length > 0 && h('figcaption', null, withPending(display.caption))); break
+          case 'figure': content = h('figure', attributes, block.images.map((img, i) => renderImage(img, i, true)), display.caption.length > 0 && h('figcaption', null, withPending(display.caption))); break
           case 'table': content = h('div', { ...attributes, className: 'dsh-arxiv-tablewrap' }, h('table', null,
             display.caption.length > 0 && h('caption', null, withPending(display.caption)),
-            h('tbody', null, display.rows.map((row, i) => h('tr', { key: i }, row.map((cell, j) => h(cell.header ? 'th' : 'td', { key: j, rowSpan: cell.rowspan, colSpan: cell.colspan }, pending ? h('span', { className: 'dsh-arxiv-reserve', 'aria-hidden': true, inert: '' }, inline(cell.inlines, () => {})) : inline(cell.inlines, go))))))), pending && display.caption.length === 0 && stub); break
+            h('tbody', null, display.rows.map((row, i) => h('tr', { key: i }, row.map((cell, j) => h(cell.header ? 'th' : 'td', { key: j, rowSpan: cell.rowspan, colSpan: cell.colspan }, withPending(cell.inlines, true))))))), pending && display.caption.length === 0 && stub); break
           case 'math': content = h('div', attributes, block.math.mathml ? mathTree(block.math.mathml) : h('code', null, block.math.text), block.label && h('span', { className: 'dsh-arxiv-subtle' }, ` ${block.label}`)); break
           case 'quote': content = h('blockquote', attributes, withPending(display.inlines)); break
           case 'pre': content = h('pre', attributes, textOf(display.inlines)); break

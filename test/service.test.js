@@ -8,7 +8,7 @@ import { createDeepSeekTts, createMediaCache, translationPlan } from '../media.j
 import { EventEmitter } from 'node:events'
 import { mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import { normalizeArxivInput } from '../paper.js'
+import { normalizeArxivInput, parsePaperHtml } from '../paper.js'
 
 const fixture = {
   id: '2401.01234v2', title: 'First paper', absUrl: 'https://arxiv.org/abs/2401.01234v2', htmlUrl: 'https://arxiv.org/html/2401.01234v2',
@@ -640,6 +640,100 @@ test('disabled or browser-only translation cache never touches workspace files',
     assert.equal(stats.unavailable, true)
     assert.equal(stats.bytes, 0)
     assert.equal(stats.limitBytes, 64 * 1024 * 1024)
+  }
+})
+
+const illustrated = parsePaperHtml(`<article><h1>Graphics</h1><figure id="f1">
+  <object type="image/svg+xml" data="chart.svg"></object><figcaption>Plot.</figcaption></figure>
+  <ul><li><table><tr><td><a href="#f1"><em><img src="icon.svg"></em></a></td></tr></table></li></ul></article>`, fixture.id)
+const imageInput = { action: 'image', sessionId: 'reader', paperId: illustrated.id, src: `${illustrated.htmlUrl}/chart.svg` }
+const graphic = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>')
+const imageResponse = () => new Response(graphic, { headers: { 'content-type': 'image/svg+xml' } })
+
+test('images are scoped to the open paper, including nested cells, even without a writable workspace', async () => {
+  const { ctx } = fakeHarness()
+  const calls = []
+  const service = createReaderService(ctx, {}, { fetchImage: async src => { calls.push(src); return imageResponse() } })
+  const image = overrides => service.dispatch({ ...imageInput, ...overrides }, allow)
+  await assert.rejects(image(), { code: 'no_image' })
+  service.state.open('reader', illustrated)
+  for (const src of ['https://example.invalid/x.svg', `${fixture.htmlUrl}/other.svg`, `${fixture.htmlUrl}/../fake.svg`,
+    'https://arxiv.org/html/2401.01234v1/chart.svg', 'https://arxiv.org/html/2402.11111v2/chart.svg', '', null]) {
+    await assert.rejects(image({ src }), { code: 'no_image' })
+  }
+  await assert.rejects(image({ sessionId: 'standard' }), { code: 'no_reader_session' })
+  assert.equal(calls.length, 0)
+  const icon = `${fixture.htmlUrl}/icon.svg`
+  assert.deepEqual(await image({ src: icon }), { mime: 'image/svg+xml', bytes: graphic })
+  assert.deepEqual(await image(), { mime: 'image/svg+xml', bytes: graphic })
+  assert.deepEqual(calls, [icon, imageInput.src])
+  service.state.close('reader', fixture.id)
+  await assert.rejects(image(), { code: 'no_image' })
+})
+
+test('image requests coalesce, survive reopen offline and replace damaged files on retry', async t => {
+  const { ctx, dir } = await cacheHarness(t)
+  let downloads = 0, offline = false
+  const open = () => {
+    const service = createReaderService(ctx, {}, { fetchImage: async src => {
+      assert.equal(src, imageInput.src)
+      downloads++
+      if (offline) throw new Error('offline')
+      return imageResponse()
+    } })
+    service.state.open('reader', illustrated)
+    return (force = false) => service.dispatch({ ...imageInput, force }, allow)
+  }
+  const first = open()
+  const [a, b] = await Promise.all([first(), first()])
+  assert.deepEqual(a, b)
+  assert.equal(downloads, 1)
+  const folder = path.join(dir, '.dsh-arxiv-reader', 'image')
+  const files = await readdir(folder)
+  assert.equal(files.length, 1)
+  assert.match(files[0], /^[0-9a-f]{64}\.bin$/u)
+  offline = true
+  const next = open()
+  assert.deepEqual(await next(), a)
+  assert.equal(downloads, 1)
+  await assert.rejects(next(true), { code: 'network_error' })
+  assert.deepEqual(await next(), a) // Failed refresh did not overwrite a valid entry.
+  await writeFile(path.join(folder, files[0]), '<html>not an image</html>')
+  offline = false
+  assert.deepEqual(await next(), a)
+  assert.equal(downloads, 3)
+  assert.deepEqual(await next(true), a)
+  assert.equal(downloads, 4)
+  assert.deepEqual(await open()(), a)
+  assert.equal(downloads, 4)
+})
+
+test('image HTTP responses use authenticated POST, correct MIME, nosniff and raw bytes', async t => {
+  const { ctx, dir } = await cacheHarness(t)
+  t.mock.method(globalThis, 'fetch', () => assert.fail('expected a local cache hit'))
+  let service, route
+  Object.assign(ctx, {
+    provide(_name, value) { service = value }, on() {}, effect(fn) { t.after(fn()) },
+    webServer: { register(value) { route = value; return () => {} } },
+  })
+  applyHost(ctx)
+  service.state.open('reader', illustrated)
+  const cache = createMediaCache({ workspaceRoot: dir })
+  await cache.write('image', [1, imageInput.src], graphic)
+  for (const kind of ['guest', 'owner']) {
+    const response = Object.assign(new EventEmitter(), {
+      writeHead(status, headers) { Object.assign(this, { status, headers }); return this },
+      end(body) { this.body = body; this.writableEnded = true },
+    })
+    await route.handler({ method: 'POST', headers: { 'content-type': 'application/json', 'x-dsh-arxiv-reader': '1' },
+      async *iterator() { yield Buffer.from(JSON.stringify(imageInput)) },
+    }, response, { principal: { kind }, signal: allow })
+    if (kind === 'guest') { assert.equal(response.status, 403); continue }
+    assert.equal(response.status, 200)
+    assert.equal(response.headers['content-type'], 'image/svg+xml')
+    assert.equal(response.headers['x-content-type-options'], 'nosniff')
+    assert.match(response.headers['content-security-policy'], /sandbox/)
+    assert.deepEqual(response.body, graphic)
   }
 })
 

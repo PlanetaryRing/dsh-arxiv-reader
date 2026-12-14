@@ -12,7 +12,7 @@ function harness() {
   const log = [], stored = new Map(), nav = new AbortController()
   let client
   const scope = {
-    window: { __ModuleLoader__: { load: definition => { client = definition } } }, AbortSignal,
+    window: { __ModuleLoader__: { load: definition => { client = definition } } }, AbortSignal, URL,
     localStorage: { getItem: key => stored.get(key), setItem: (key, value) => stored.set(key, value) },
     fetch: async (url, init) => {
       assert.equal(url, '/dsh-arxiv-reader/v1')
@@ -20,7 +20,7 @@ function harness() {
       return { ok: true, json: async () => ({ ok: true }) }
     },
   }
-  vm.runInNewContext(source.replace('factory(require) {', '$& globalThis.helpers = { readerChats, loadTabs };'), scope)
+  vm.runInNewContext(source.replace('factory(require) {', '$& globalThis.helpers = { readerChats, loadTabs, request, originalImageUrl, imageLoadPlan };'), scope)
   const plugin = client.factory(() => ({ Component: class {} }))
   const items = [{ workspaceId: 'wrong', sessionIds: [] }, { workspaceId: 'work', sessionIds: ['original'] }]
   const session = { openState: 'open', blank: true }
@@ -111,6 +111,93 @@ test('navigation elsewhere, failure to open, or rejected handoff never replaces 
     assert.equal(chats.pendingFor('fresh'), null)
     assert.equal(log.includes('fresh'), false)
   }
+})
+
+test('image requests use the existing authenticated reader endpoint and handle binary and JSON responses', async () => {
+  const { scope } = harness()
+  const args = { sessionId: 'original', paperId: '2505.09388v1', src: 'https://arxiv.org/html/2505.09388v1/posttrain_pipeline.svg' }
+  const { signal } = new AbortController()
+  const download = () => scope.helpers.request('image', args, signal)
+  scope.fetch = async (url, init) => {
+    assert.equal(url, '/dsh-arxiv-reader/v1')
+    assert.equal(init.signal, signal)
+    assert.equal(init.method, 'POST')
+    assert.equal(init.credentials, 'same-origin')
+    assert.equal(init.headers['x-dsh-arxiv-reader'], '1')
+    assert.deepEqual(JSON.parse(init.body), { ...args, action: 'image' })
+    return new Response('<svg/>', { headers: { 'content-type': 'image/svg+xml' } })
+  }
+  const blob = await download()
+  assert.equal(blob.type, 'image/svg+xml')
+  assert.equal(await blob.text(), '<svg/>')
+  scope.fetch = async () => new Response('<html/>', { headers: { 'content-type': 'text/html' } })
+  await assert.rejects(download(), /Unexpected image format/)
+  scope.fetch = async () => Response.json({ error: { code: 'too_large' } }, { status: 413 })
+  await assert.rejects(download(), { code: 'too_large', status: 413 })
+})
+
+const original = 'https://arxiv.org/html/2406.13352v3/overview.svg'
+function imagePlan() {
+  const { scope } = harness()
+  const events = []
+  const plan = scope.helpers.imageLoadPlan(original, src => events.push(src), reason => events.push(reason))
+  return { plan, events }
+}
+
+test('only the original paper on arxiv.org is eligible for direct image loading', () => {
+  const { scope } = harness()
+  const check = src => scope.helpers.originalImageUrl('2406.13352v3', src)
+  assert.equal(check(original), original)
+  for (const bad of [original.replace('v3', 'v2'), original.replace('arxiv.org', 'example.org'),
+    original.replace('overview', '../other'), original + '?x', 'javascript:bad', 'data:image/svg+xml,bad']) assert.equal(check(bad), null)
+})
+
+test('a Host timeout switches to the original once, and a late error never removes a loaded image', () => {
+  const { plan, events } = imagePlan()
+  plan.failed('imageTimeout')
+  plan.direct()
+  assert.equal(plan.loaded(original), true)
+  plan.failed('imageNetwork')
+  plan.ready('blob:late')
+  assert.deepEqual(events, [original])
+  const retry = imagePlan()
+  retry.plan.failed('imageTimeout')
+  retry.plan.broken(original)
+  assert.deepEqual(retry.events, [original, 'imageTimeout'])
+})
+
+test('a slow Host can still win when direct loading stalls, fails or finishes late', () => {
+  const { plan, events } = imagePlan()
+  plan.direct()
+  plan.broken(original)
+  plan.ready('blob:host')
+  assert.equal(plan.loaded('blob:host'), true)
+  assert.deepEqual(events, [original, null, 'blob:host'])
+  const race = imagePlan()
+  race.plan.direct()
+  race.plan.ready('blob:host')
+  assert.equal(race.plan.loaded(original), false)
+  race.plan.broken(original)
+  race.plan.broken('blob:host')
+  assert.equal(race.plan.loaded(original), true)
+  assert.deepEqual(race.events, [original, 'blob:host', original])
+})
+
+test('cache hits stay local, decode failures fall back, and size errors are not retried', () => {
+  const cached = imagePlan()
+  cached.plan.ready('blob:cached')
+  cached.plan.loaded('blob:cached')
+  cached.plan.direct()
+  assert.deepEqual(cached.events, ['blob:cached'])
+  const broken = imagePlan()
+  broken.plan.ready('blob:bad')
+  broken.plan.broken('blob:bad')
+  broken.plan.broken(original)
+  assert.deepEqual(broken.events, ['blob:bad', original, 'imageDecode'])
+  const large = imagePlan()
+  large.plan.failed('imageSize')
+  large.plan.direct()
+  assert.deepEqual(large.events, ['imageSize'])
 })
 
 test('old tab records and malformed bookmarks restore with safe defaults', () => {

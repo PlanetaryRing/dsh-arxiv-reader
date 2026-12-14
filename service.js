@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto'
 import { promisify } from 'node:util'
 import { gzip, gunzip } from 'node:zlib'
-import { fetchPaperHtml, normalizeArxivInput, parsePaperHtml } from './paper.js'
+import { fetchPaperHtml, imageSource, normalizeArxivInput, parsePaperHtml } from './paper.js'
+import { fetchPaperImage, imageMime, MAX_IMAGE_BYTES } from './paper-image.js'
 import { READER_PRESET } from './reader-preset.js'
 import { blockText, flattenBlocks, MAX_PAPERS, ReaderState, sectionTitleBlock, sourceBlock } from './reader-registry.js'
 import { createMediaCache, createDeepSeekTts, createSpeakableScript, MediaModelError, normalizeTtsLanguage, splitTtsText, translateInline, translationPlan, TtsError } from './media.js'
@@ -215,6 +216,8 @@ export function createReaderService(ctx, initial, options = {}) {
   const modelQueue = new WorkQueue(3)
   const ttsQueue = new WorkQueue(2)
   const paperQueue = new WorkQueue(3)
+  const imageQueue = new WorkQueue(3)
+  const imageSources = new WeakMap()
   const tts = options.tts ?? createDeepSeekTts()
   const caches = new Map()
   const translationJobs = new Set()
@@ -246,7 +249,7 @@ export function createReaderService(ctx, initial, options = {}) {
     let cache = caches.get(key)
     if (!cache) {
       cache = createMediaCache({
-        workspaceRoot: root, audioMaxBytes: config.audioCacheMiB * 1024 * 1024,
+        workspaceRoot: root, audioMaxBytes: config.audioCacheMiB * 1024 * 1024, imageFileMaxBytes: MAX_IMAGE_BYTES,
         translationMaxBytes: config.translationCacheMiB * 1024 * 1024,
         translationMaxAgeMs: config.translationCacheTtlDays * 86_400_000,
       })
@@ -310,6 +313,47 @@ export function createReaderService(ctx, initial, options = {}) {
     signal.throwIfAborted()
     if (cache) await writePaperCache(cache, reference, { id: ref.id, html, fetchedAt: Date.now() })
     return paper
+  }
+
+  // Never turn the reader into a URL proxy. Only source images parsed out of
+  // the open paper qualify, including inline graphics in tables and lists.
+  function imagesOf(paper) {
+    if (imageSources.has(paper)) return imageSources.get(paper)
+    const sources = new Set()
+    function visit(tokens) {
+      for (const token of tokens) {
+        if (token.type === 'image') sources.add(token.src)
+        if (token.children) visit(token.children)
+      }
+    }
+    for (const section of paper.sections) {
+      for (const block of flattenBlocks(section.blocks)) {
+        if (block.type === 'figure') for (const image of block.images) sources.add(image.src)
+        for (const fragment of blockFragments(block)) visit(fragment.tokens)
+      }
+    }
+    imageSources.set(paper, sources)
+    return sources
+  }
+
+  async function loadImage(agent, { paperId, src, force }, signal) {
+    const paper = state.paper(agent.id, paperId)
+    if (!paper || !src || imageSource(src, paper) !== src || !imagesOf(paper).has(src)) {
+      throw new ReaderError('no_image', 'This image is not part of an open paper.', 404)
+    }
+    const cache = cacheFor(agent)
+    const download = shared => imageQueue.run(() => fetchPaperImage(src, { signal: shared, fetch: options.fetchImage }), shared)
+    // Normally the resource URL is versioned. If even the article metadata
+    // lacks a version, don't keep a changing URL indefinitely under one key.
+    const key = [1, src]
+    if (paper.id === paperBase(paper.id) && src.startsWith(`${paper.htmlUrl}/`)) key.push(Math.floor(Date.now() / PAPER_CACHE_TTL_MS))
+    const bytes = cache ? await cache.getOrCreate('image', key, download, {
+      signal, force: force === true, validate: imageMime,
+    }) : await download(signal)
+    signal.throwIfAborted()
+    const mime = imageMime(bytes)
+    if (!mime) throw new ReaderError('invalid_image', 'Invalid paper image.', 502)
+    return { bytes, mime }
   }
 
   function getBlock(sessionId, paperId, blockId) {
@@ -601,6 +645,7 @@ export function createReaderService(ctx, initial, options = {}) {
     const agent = session(input.sessionId)
     switch (input.action) {
       case 'inherit_reader': return inheritReader(agent, input, signal)
+      case 'image': return loadImage(agent, input, signal)
       case 'paper': {
         const reference = normalizeArxivInput(input.paper)
         const known = state.paper(agent.id, reference.id)
