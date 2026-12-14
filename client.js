@@ -36,6 +36,9 @@ window.__ModuleLoader__.load({
     Object.assign(COPY.en, { tts_audio_incomplete: 'The DeepSeek audio stream ended before all samples were received. Retry or choose a shorter passage.', tts_audio_format: 'DeepSeek returned an audio format the reader cannot play.', tts_audio: 'The DeepSeek audio exceeded the reader limit or declared an invalid length. Try a shorter passage.' })
 
     Object.assign(COPY.zh, {
+      newChat: '新建对话', creatingChat: '正在新建…', newChatHint: '保留论文和阅读位置，开始不带历史消息的新对话',
+      newChatFailed: '未能新建对话，当前对话和论文已保留。请稍后重试。',
+      inheritFailed: '新对话未能接收阅读状态，已留在原对话。请检查论文是否仍能打开后重试。',
       more: '更多操作', menuHint: '阅读操作与设置（正文中可点右键或按 Shift+F10）', paperActions: '论文操作', copyText: '复制选中文字', copied: '已复制选中文字。', copyFailed: '未能访问剪贴板，请在正文中选中文字后手动复制。', readerSettings: '阅读器设置', backToReader: '返回阅读器', backToActions: '返回操作菜单',
       followChatModel: '跟随当前对话模型', translationModelHint: '保存后用于新的翻译请求，不会切换对话模型。', refreshModels: '刷新模型列表',
       modelsLoading: '正在获取模型列表…', modelsEmpty: '没有可选模型。请在 DSH「设置 → 模型」中配置供应商，再刷新列表。',
@@ -56,6 +59,9 @@ window.__ModuleLoader__.load({
       cacheScopeNote: '全局设置页只管理浏览器缓存；工作区缓存请在阅读器的设置中清理。',
     })
     Object.assign(COPY.en, {
+      newChat: 'New chat', creatingChat: 'Creating…', newChatHint: 'Keep papers and reading positions and start a chat without previous messages',
+      newChatFailed: 'Could not start a chat. Your current chat and papers are unchanged. Try again.',
+      inheritFailed: 'Could not transfer your reading position. You are still in the original chat. Check that the papers are available and retry.',
       more: 'More actions', menuHint: 'Reading actions and settings (right-click or press Shift+F10 in the paper)', paperActions: 'Paper actions', copyText: 'Copy selected text', copied: 'Selected text copied.', copyFailed: 'Clipboard unavailable. Select the text in the paper and copy it manually.', readerSettings: 'Reader settings', backToReader: 'Back to reader', backToActions: 'Back to actions',
       followChatModel: 'Follow the current conversation model', translationModelHint: 'Used for new translation requests after saving. This does not switch the conversation model.', refreshModels: 'Refresh model list',
       modelsLoading: 'Loading available models…', modelsEmpty: 'No models are listed. Configure a provider in DSH Settings → Models, then refresh.',
@@ -98,6 +104,12 @@ ${Array.from({ length: 38 }, (_, index) => `.dsh-arxiv-layout:has(.dsh-arxiv-cen
 .dsh-arxiv-reader{display:flex;flex-direction:column;min-width:0;min-height:0;height:100%;position:relative;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font:inherit}
 .dsh-arxiv-head,.dsh-arxiv-tabs,.dsh-arxiv-actions,.dsh-arxiv-player{display:flex;align-items:center;gap:6px;padding:7px 12px;border-block-end:1px solid var(--dsw-alias-border-l1);flex:none}
 .dsh-arxiv-head{min-height:42px;padding-inline-start:max(12px,var(--dsh-frame-leading-clearance,0px));flex-wrap:wrap}
+.dsh-arxiv-reader{container:arxiv-reader / inline-size}
+.dsh-arxiv-new-chat{display:inline-flex;align-items:center;gap:4px}
+.dsh-arxiv-new-chat svg{width:16px;height:16px;flex:none}
+.dsh-arxiv-new-chat[aria-busy=true] svg{animation:dsh-arxiv-spin 1s linear infinite}
+@container arxiv-reader (max-width:580px){.dsh-arxiv-new-chat span{display:none}}
+@media (prefers-reduced-motion:reduce){.dsh-arxiv-new-chat[aria-busy=true] svg{animation:none}}
 .dsh-arxiv-tabs{overflow:auto;padding-block:4px}
 .dsh-arxiv-actions,.dsh-arxiv-player{flex-wrap:wrap}
 .dsh-arxiv-reader button,.dsh-arxiv-reader select,.dsh-arxiv-reader input,.dsh-arxiv-settings button,.dsh-arxiv-settings input,.dsh-arxiv-settings select,.dsh-arxiv-settings textarea{font:inherit;color:inherit}
@@ -184,13 +196,88 @@ ${Array.from({ length: 38 }, (_, index) => `.dsh-arxiv-layout:has(.dsh-arxiv-cen
       return json
     }
 
+    const RATES = [0.75, 1, 1.25, 1.5, 1.75, 2]
     function loadTabs(sessionId) {
-      try {
-        const value = JSON.parse(localStorage.getItem(`dsh.arxiv-tabs.${sessionId}`) || '{}')
-        return { ids: Array.isArray(value.ids) ? value.ids.filter(x => typeof x === 'string').slice(0, 12) : [], active: typeof value.active === 'string' ? value.active : null }
-      } catch { return { ids: [], active: null } }
+      let value
+      try { value = JSON.parse(localStorage.getItem(`dsh.arxiv-tabs.${sessionId}`)) } catch { /* storage is optional */ }
+      const ids = Array.isArray(value?.ids) ? value.ids.filter(x => typeof x === 'string').slice(0, 12) : []
+      const positions = [], playback = []
+      for (const id of ids) {
+        const anchor = value.positions?.[id]
+        if (typeof anchor?.id === 'string' && Number.isFinite(anchor.offset)) positions.push([id, anchor])
+        if (typeof value.playback?.[id] === 'string') playback.push([id, value.playback[id]])
+      }
+      return {
+        ids, active: ids.includes(value?.active) ? value.active : ids[0] ?? null,
+        positions: Object.fromEntries(positions), playback: Object.fromEntries(playback),
+        translated: value?.translated === true, rate: RATES.includes(value?.rate) ? value.rate : 1,
+        width: Number.isInteger(value?.width) && value.width >= 38 && value.width <= 75 ? value.width : 60,
+      }
     }
     const saveTabs = (sessionId, value) => { try { localStorage.setItem(`dsh.arxiv-tabs.${sessionId}`, JSON.stringify(value)) } catch { /* storage is optional */ } }
+
+    // A single, session-addressed handoff bridges the two native conversation mounts.
+    // Bodies and completed translations never go into localStorage or the chat draft.
+    function readerChats(ctx) {
+      let pending = null
+      const creating = new Set()
+      return {
+        pendingFor: id => pending?.id === id ? pending : null,
+        consumed(id) { if (pending?.id === id) pending = null },
+        async start(sessionId, snapshot, lifetime, beforeOpen) {
+          if (lifetime.aborted || creating.has(sessionId)) return
+          creating.add(sessionId)
+          try {
+            const signal = AbortSignal.any([lifetime, ctx.layout.beginNavigation()])
+            const list = ctx.workspaces.list.getSnapshot()
+            if (list.phase !== 'ready') throw new Error('Workspace not ready')
+            const workspace = list.items.find(item => item.sessionIds.includes(sessionId))
+            const location = workspace ? { workspaceId: workspace.workspaceId } : { cwd: ctx.sessions.list.getSnapshot().byId[sessionId]?.cwd }
+            if (!location.workspaceId && !location.cwd) throw new Error('Missing reader location')
+            // No sessionId: unlike startSession, this cannot reuse a blank with an existing draft.
+            const id = await ctx.sessions.create({ ...location, agentPreset: PRESET })
+            if (signal.aborted) return
+            if (!id || id === sessionId) throw new Error('Expected a fresh session')
+            await ctx.sessions.using(id, { source: 'controllerOperation', signal }, async reference => {
+              signal.throwIfAborted()
+              const session = reference.binding.session.getSnapshot()
+              if (session.openState !== 'open' || !session.blank || session.removed) throw new Error('New chat unavailable')
+              const { view, lang } = snapshot()
+              const anchor = view.positions[view.active]
+              try {
+                const result = await request('inherit_reader', {
+                  sessionId, targetSessionId: id, ids: view.ids, paperId: view.active,
+                  sectionId: anchor?.sectionId, blockId: anchor?.id, language: view.translated ? lang : null,
+                }, signal)
+                if (!result.ok) throw new Error('Reader not ready')
+                if (signal.aborted) return
+                // Reloading an evicted tab may have taken long enough for the reader to scroll.
+                const latest = snapshot().view.positions[view.active]
+                if (latest && (latest.id !== anchor?.id || latest.sectionId !== anchor?.sectionId)) {
+                  const updated = await request('position', { sessionId: id, paperId: view.active, sectionId: latest.sectionId, blockId: latest.id, language: view.translated ? lang : null }, signal)
+                  if (!updated.ok) throw new Error('Reader position unavailable')
+                }
+              } catch (error) {
+                if (signal.aborted) return
+                throw Object.assign(new Error('Reader handoff failed', { cause: error }), { code: 'inheritFailed' })
+              }
+              if (signal.aborted || ctx.sidebarRight.mounted.getSnapshot() !== sessionId) return
+              const latest = snapshot()
+              const completed = {}
+              for (const [key, entry] of Object.entries(latest.translations)) {
+                if (entry.block && view.ids.includes(key.split('\u001f', 1)[0])) completed[key] = { block: entry.block }
+              }
+              beforeOpen()
+              if (!latest.failedRestore) saveTabs(sessionId, latest.view)
+              saveTabs(id, latest.view)
+              pending = { ...latest, id, translations: completed }
+              try { ctx.uiWorkspace.openSession(id) }
+              catch (error) { pending = null; throw error }
+            })
+          } finally { creating.delete(sessionId) }
+        },
+      }
+    }
     const uiError = (error, t) => ({ invalid_input: t('invalidInput'), html_unavailable: t('noHtml'), network_error: t('network'), timeout: t('network'), no_reader_session: t('notReady'), unsupported_language: t('ttsLanguage'), TTS_UNSUPPORTED_LANGUAGE: t('ttsLanguage'), tts_key_required: t('keyMissing') })[error?.code] ?? error?.message ?? t('error')
     function speechError(error, t) {
       if (SPEECH_ERRORS.has(error?.code)) return t(error.code)
@@ -671,26 +758,31 @@ ${Array.from({ length: 38 }, (_, index) => `.dsh-arxiv-layout:has(.dsh-arxiv-cen
         }))
     }
 
-    function Reader({ sessionId, inputActions, t, chatHidden, setChatHidden, loadModelCatalog }) {
-      const [papers, setPapers] = useState([])
-      const [activeId, setActive] = useState(null)
+    function Reader({ sessionId, inputActions, t, chatHidden, setChatHidden, loadModelCatalog, chats, view, paperWidth }) {
+      const handoff = chats.pendingFor(sessionId)
+      const [inherited] = useState(!!handoff)
+      const [papers, setPapers] = useState(() => handoff?.papers ?? [])
+      const [activeId, setActive] = useState(view.active)
       const [input, setInput] = useState('')
-      const [loading, setLoading] = useState(false)
+      const [loading, setLoading] = useState(!inherited && !!view.ids.length)
+      const [creating, setCreating] = useState(false)
+      const snapshot = useRef(null)
+      const failedRestore = useRef(false)
       const [openError, setOpenError] = useState(null)
       const [notice, setNotice] = useState('')
-      const [settings, setSettings] = useState(null)
+      const [settings, setSettings] = useState(() => handoff?.settings ?? null)
       const [showSettings, setShowSettings] = useState(false)
-      const [translated, setTranslated] = useState(false)
-      const [lang, setLang] = useState('zh')
+      const [translated, setTranslated] = useState(view.translated)
+      const [lang, setLang] = useState(() => handoff?.lang ?? 'zh')
       const [sectionIndex, setSectionIndex] = useState(0)
       const [position, setPosition] = useState(null)
       const [inFlight, setInFlight] = useState(() => new Set())
-      const [translations, setTranslations] = useState({})
-      const [translateAll, setTranslateAll] = useState(false)
+      const [translations, setTranslations] = useState(() => handoff?.translations ?? {})
+      const [translateAll, setTranslateAll] = useState(() => handoff?.translateAll ?? false)
       const [prefetchFrom, setPrefetchFrom] = useState(null)
       const [pick, setPick] = useState(false)
-      const [player, setPlayer] = useState(null)
-      const [rate, setRate] = useState(1)
+      const [player, setPlayer] = useState(() => view.playback[activeId] ? { id: view.playback[activeId], phase: 'paused' } : null)
+      const [rate, setRate] = useState(view.rate)
       const scroll = useRef(null)
       const lifetime = useRef(null)
       const translationRun = useRef(null)
@@ -701,8 +793,8 @@ ${Array.from({ length: 38 }, (_, index) => `.dsh-arxiv-layout:has(.dsh-arxiv-cen
       const speech = useRef({ epoch: 0, requests: new Map(), audio: null, objectUrl: null, follow: true })
       const paper = papers.find(value => value.id === activeId)
       const target = translated ? lang : null
-      const positions = useRef(new Map())
-      const remembered = useRef(null)
+      const positions = useRef(null)
+      if (!positions.current) positions.current = new Map(Object.entries(view.positions))
       const transValues = useRef(translations)
       transValues.current = translations
       const [menu, setMenu] = useState(null)
@@ -715,7 +807,8 @@ ${Array.from({ length: 38 }, (_, index) => `.dsh-arxiv-layout:has(.dsh-arxiv-cen
       }, [menu])
       const playingState = useRef(player)
       playingState.current = player
-      const lastPlayback = useRef(new Map())
+      const lastPlayback = useRef(null)
+      if (!lastPlayback.current) lastPlayback.current = new Map(Object.entries(view.playback))
       const queuedQuote = useRef(null)
       useLayoutEffect(() => {
         if (chatHidden || queuedQuote.current === null) return
@@ -803,20 +896,24 @@ ${Array.from({ length: 38 }, (_, index) => `.dsh-arxiv-layout:has(.dsh-arxiv-cen
       useEffect(() => {
         const controller = new AbortController()
         lifetime.current = controller
-        request('settings', {}, controller.signal).then(info => { setSettings(info.settings); setLang(info.settings.targetLanguage) }).catch((e) => { if (!controller.signal.aborted) setNotice(uiError(e, t)) })
-        const saved = loadTabs(sessionId)
+        chats.consumed(sessionId)
+        if (!settings) request('settings', {}, controller.signal).then(info => {
+          if (!controller.signal.aborted) { setSettings(info.settings); setLang(info.settings.targetLanguage) }
+        }).catch((e) => { if (!controller.signal.aborted) { setSettings({}); setNotice(uiError(e, t)) } })
         async function restore() {
-          if (saved.ids.length === 0) return
+          if (inherited || !view.ids.length) return
           setLoading(true)
           let next = []
           try {
-            for (const id of saved.ids) {
+            for (const id of view.ids) {
               if (controller.signal.aborted) return
               try { const loaded = await request('paper', { sessionId, paper: id }, controller.signal); if (!next.some(item => item.id === loaded.id)) next = [...next, loaded] }
-              catch (e) { if (!controller.signal.aborted) setNotice(uiError(e, t)) }
+              catch (e) { if (!controller.signal.aborted) { failedRestore.current = true; setNotice(uiError(e, t)) } }
             }
             if (controller.signal.aborted) return
-            setPapers(next); setActive(next.find(value => value.id === saved.active)?.id ?? next[0]?.id ?? null)
+            const active = next.find(value => value.id === view.active)?.id ?? next[0]?.id ?? null
+            setPapers(next); setActive(active)
+            if (active !== view.active) setPlayer(null)
           } finally { if (!controller.signal.aborted) setLoading(false) }
         }
         void restore()
@@ -843,48 +940,52 @@ ${Array.from({ length: 38 }, (_, index) => `.dsh-arxiv-layout:has(.dsh-arxiv-cen
         const direct = element(id) ?? findReaderElement(scroll.current, 'data-paper-anchor', id)
         if (direct) scroll.current.scrollTop += direct.getBoundingClientRect().top - scroll.current.getBoundingClientRect().top - offset
       }
+      function visiblePassage() {
+        const box = scroll.current
+        if (!box || !paper) return null
+        const top = box.getBoundingClientRect().top
+        const node = [...box.querySelectorAll('[data-passage]')].find(item => item.getBoundingClientRect().bottom > top + 20)
+        if (!node) return null
+        return { id: node.dataset.passage, sectionId: node.closest('[data-section]')?.dataset.section, offset: node.getBoundingClientRect().top - top }
+      }
       function detectPosition(event) {
         const box = scroll.current
-        if (!box || !paper) return
-        const top = box.getBoundingClientRect().top + 20
-        const inView = [...box.querySelectorAll('[data-passage]')].find(node => node.getBoundingClientRect().bottom > top)
-        const key = inView?.dataset.passage ?? null
-        const parent = inView?.closest('[data-section]')?.dataset.section
-        setPosition(key)
-        if (key) positions.current.set(paper.id, key)
-        const index = parent === undefined ? 0 : paper.sections.findIndex(section => section.id === parent)
+        const anchor = visiblePassage()
+        if (!anchor) return
+        setPosition(anchor.id)
+        positions.current.set(paper.id, anchor)
+        const index = anchor.sectionId === undefined ? 0 : paper.sections.findIndex(section => section.id === anchor.sectionId)
         if (index >= 0) {
           setSectionIndex(index)
           if (event && translated) {
             const next = paper.sections[index + 1]
             const nextTop = next && findReaderElement(box, 'data-section', next.id)?.getBoundingClientRect().top
-            if (nextTop !== undefined && box.scrollTop > 0 && nextTop - top < 2 * box.clientHeight) setPrefetchFrom(index)
+            if (nextTop !== undefined && box.scrollTop > 0 && nextTop - box.getBoundingClientRect().top - 20 < 2 * box.clientHeight) setPrefetchFrom(index)
           }
         }
       }
       useLayoutEffect(() => {
         if (!paper || showSettings) return
-        const saved = remembered.current
-        const current = saved?.id ?? positions.current.get(paper.id)
-        remembered.current = null
-        if (current) go(current, saved?.offset)
+        const saved = positions.current.get(paper.id)
+        if (saved) go(saved.id, saved.offset)
         else if (scroll.current) scroll.current.scrollTop = 0
         detectPosition()
       }, [paper, translated, showSettings])
       useEffect(() => {
+        if (loading && !paper) return
         const controller = new AbortController()
         // Coalesce continuous scroll snapshots before sending them to the Host.
         const update = () => request('position', { sessionId, paperId: paper?.id ?? null, sectionId: paper?.sections[sectionIndex]?.id, blockId: position, language: target }, controller.signal).catch(() => {})
         const timer = setTimeout(update, 50)
         return () => { clearTimeout(timer); controller.abort() }
-      }, [paper, sectionIndex, position, target, sessionId])
+      }, [paper, sectionIndex, position, target, sessionId, loading])
 
 
       const transKey = (paperId, language, id) => `${paperId}\u001f${language}\u001f${id}`
       // Restore every cached passage before any model request starts, merging
       // the workspace copy with the browser copy in both directions.
       useEffect(() => {
-        if (!paper || !translated || showSettings) return
+        if (!paper || !translated || showSettings || !settings) return
         const controller = new AbortController()
         const key = `${paper.id}\u001f${lang}`
         setBackfill(null)
@@ -1081,16 +1182,60 @@ ${Array.from({ length: 38 }, (_, index) => `.dsh-arxiv-layout:has(.dsh-arxiv-cen
         }
       }
 
+      function readingView() {
+        const ids = papers.map(item => item.id)
+        const playback = new Map(lastPlayback.current)
+        const current = playingState.current
+        if (current && current.phase !== 'end') playback.set(activeId, current.id)
+        else playback.delete(activeId)
+        const forOpenTabs = map => Object.fromEntries(ids.filter(id => map.has(id)).map(id => [id, map.get(id)]))
+        return { ids, active: activeId, width: paperWidth, translated, rate, positions: forOpenTabs(positions.current), playback: forOpenTabs(playback) }
+      }
+      useLayoutEffect(() => {
+        snapshot.current = () => {
+          const anchor = visiblePassage()
+          if (anchor) positions.current.set(activeId, anchor)
+          return { view: readingView(), papers, settings, lang, translations, translateAll, failedRestore: failedRestore.current }
+        }
+      })
+      // Keep the previous bookmarks if a temporary load error hid some tabs.
+      useEffect(() => {
+        if (loading || failedRestore.current) return
+        const save = () => saveTabs(sessionId, readingView())
+        save()
+        window.addEventListener('pagehide', save)
+        return () => window.removeEventListener('pagehide', save)
+      }, [sessionId, papers, activeId, translated, rate, paperWidth, loading])
+      useEffect(() => () => {
+        if (!failedRestore.current && snapshot.current) {
+          const saved = snapshot.current()
+          if (saved.papers.length || !saved.view.active) saveTabs(sessionId, saved.view)
+        }
+      }, [sessionId])
+
+      async function newChat() {
+        const signal = lifetime.current?.signal
+        if (!signal || signal.aborted || loading || creating) return
+        setCreating(true); setNotice(''); setMenu(null)
+        try {
+          await chats.start(sessionId, () => snapshot.current(), signal, () => inputActions?.persistDraft?.())
+        } catch (error) {
+          if (!signal.aborted && error.name !== 'AbortError') setNotice(t(error.code === 'inheritFailed' ? 'inheritFailed' : 'newChatFailed'))
+        } finally {
+          if (!signal.aborted) setCreating(false)
+        }
+      }
       function pickTab(id) {
         setShowSettings(false)
         if (activeId === id) return
         const previous = playingState.current
         if (activeId && previous && previous.phase !== 'end') lastPlayback.current.set(activeId, previous.id)
+        else lastPlayback.current.delete(activeId)
         const resumeAt = lastPlayback.current.get(id)
         cancelSpeech(); setPlayer(resumeAt ? { id: resumeAt, phase: 'paused' } : null); setPick(false); setTranslateAll(false); setPrefetchFrom(null); setSectionIndex(0); setPosition(null); setActive(id)
-        saveTabs(sessionId, { ids: papers.map(item => item.id), active: id })
       }
       function closePaper(id) {
+        failedRestore.current = false
         const remaining = papers.filter(value => value.id !== id)
         const next = activeId === id ? remaining[Math.min(papers.findIndex(value => value.id === id), remaining.length - 1)]?.id ?? null : activeId
         // A closed tab must not keep a manual re-translation request alive.
@@ -1101,26 +1246,25 @@ ${Array.from({ length: 38 }, (_, index) => `.dsh-arxiv-layout:has(.dsh-arxiv-cen
         lastPlayback.current.delete(id); positions.current.delete(id)
         setTranslations(old => Object.fromEntries(Object.entries(old).filter(([key]) => !key.startsWith(`${id}\u001f`))))
         setPapers(remaining)
-        saveTabs(sessionId, { ids: remaining.map(item => item.id), active: next })
         void request('close', { sessionId, paperId: id }, lifetime.current?.signal).catch(() => {})
       }
       async function openPaper(e) {
         e.preventDefault()
-        if (!input.trim() || loading) return
+        if (!input.trim() || loading || creating) return
         setOpenError(null); setLoading(true); setNotice('')
         try {
           const opened = await request('paper', { sessionId, paper: input }, lifetime.current.signal)
+          failedRestore.current = false
           const next = [...papers.filter(value => value.id !== opened.id), opened].slice(-12)
           setInput(''); setPapers(next); pickTab(opened.id)
-          saveTabs(sessionId, { ids: next.map(item => item.id), active: opened.id })
         } catch (error) { if (!lifetime.current?.signal.aborted) setOpenError({ error, fallback: inputPdf(input) }) }
         finally { if (!lifetime.current?.signal.aborted) setLoading(false) }
       }
 
       function setView(state) {
         if (translated === state) return
-        const passage = element(position)
-        remembered.current = position ? { id: position, offset: passage && scroll.current ? passage.getBoundingClientRect().top - scroll.current.getBoundingClientRect().top : 12 } : null
+        const anchor = visiblePassage()
+        if (anchor) positions.current.set(paper.id, anchor)
         setTranslated(state); setTranslateAll(false); setPrefetchFrom(null); setPick(false)
         if (playingState.current) { cancelSpeech(); setPlayer({ id: playingState.current.id, phase: 'paused' }) }
       }
@@ -1333,6 +1477,7 @@ ${Array.from({ length: 38 }, (_, index) => `.dsh-arxiv-layout:has(.dsh-arxiv-cen
       const button = (label, onClick, props = {}) => h('button', { type: 'button', onClick, ...props }, t(label))
       const heading = { id: 'paper:title', type: 'section-title', inlines: [{ type: 'text', text: paper?.title }] }
       function openPaperMenu(event) {
+        if (creating) return
         if (event.target.closest?.('a,img,button,input,select,textarea')) return
         const keyboard = event.type === 'keydown'
         if (keyboard && !(event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey))) return
@@ -1363,18 +1508,22 @@ ${Array.from({ length: 38 }, (_, index) => `.dsh-arxiv-layout:has(.dsh-arxiv-cen
       const playingIndex = units.findIndex(value => value.block.id === player?.id)
       return h('section', { className: 'dsh-arxiv-reader', 'data-pick': pick ? '' : undefined, 'aria-label': t('name') },
         h('div', { className: 'dsh-arxiv-head' }, h('strong', null, t('name')),
-          h('form', { onSubmit: openPaper }, h('input', { 'aria-label': t('urlLabel'), placeholder: t('placeholder'), value: input, maxLength: 180, onChange: e => setInput(e.target.value) }), h('button', { type: 'submit', disabled: !input.trim() || loading }, t(loading ? 'opening' : 'open'))),
+          h('form', { onSubmit: openPaper }, h('input', { 'aria-label': t('urlLabel'), placeholder: t('placeholder'), value: input, maxLength: 180, onChange: e => setInput(e.target.value) }), h('button', { type: 'submit', disabled: !input.trim() || loading || creating }, t(loading ? 'opening' : 'open'))),
+          !showSettings && h('button', { type: 'button', className: 'dsh-arxiv-new-chat', onClick: newChat,
+            disabled: loading || creating || clearingTranslations, 'aria-busy': creating, 'aria-label': t(creating ? 'creatingChat' : 'newChat'), title: t('newChatHint') },
+            h('svg', { viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
+              h('path', { d: creating ? 'M17 10a7 7 0 1 1-7-7' : 'M8 16H6l-3 2V6a3 3 0 0 1 3-3h8a3 3 0 0 1 3 3v3M14 12v6m-3-3h6' })), h('span', null, t(creating ? 'creatingChat' : 'newChat'))),
           typeof setChatHidden === 'function' && button(chatHidden ? 'showChat' : 'hideChat', () => setChatHidden(!chatHidden), { 'aria-expanded': !chatHidden }),
           showSettings ? button('backToReader', () => setShowSettings(false), { ref: headerAction }) :
-            h('button', { type: 'button', ref: headerAction, title: t('menuHint'), 'aria-label': t('menuHint'), 'aria-haspopup': 'menu', 'aria-expanded': !!menu?.header,
+            h('button', { type: 'button', ref: headerAction, disabled: creating, title: t('menuHint'), 'aria-label': t('menuHint'), 'aria-haspopup': 'menu', 'aria-expanded': !!menu?.header,
               onMouseDown: event => event.preventDefault(), onClick: () => menu?.header ? closeMenu() : setMenu({ header: true, origin: headerAction.current, paperId: activeId, selection: selectedQuote() }) }, '⋯')),
         menu && !showSettings && menu.paperId === activeId && h(ReaderMenu, { menu, t, sections: paper?.sections.filter(section => section.title) ?? [], entries, close: closeMenu, go: id => {
           go(id)
           findReaderElement(scroll.current, 'data-section', id)?.focus({ preventScroll: true })
         } }),
         papers.length > 0 && h('div', { className: 'dsh-arxiv-tabs', role: 'group', 'aria-label': t('papers') }, papers.map(item => h('span', { className: 'dsh-arxiv-tab', key: item.id },
-          h('button', { type: 'button', title: item.title, 'aria-pressed': item.id === activeId, onClick: () => pickTab(item.id) }, item.title),
-          h('button', { type: 'button', onClick: () => closePaper(item.id), 'aria-label': `${t('close')}: ${item.title}` }, '×')))),
+          h('button', { type: 'button', disabled: creating, title: item.title, 'aria-pressed': item.id === activeId, onClick: () => pickTab(item.id) }, item.title),
+          h('button', { type: 'button', disabled: creating, onClick: () => closePaper(item.id), 'aria-label': `${t('close')}: ${item.title}` }, '×')))),
         openError && h('div', { className: 'dsh-arxiv-notice', role: 'alert' }, uiError(openError.error, t), ' ', openError.fallback && openError.error.code === 'html_unavailable' && h('a', { href: openError.fallback, target: '_blank', rel: 'noopener noreferrer' }, t('pdf'))),
         notice && h('div', { className: 'dsh-arxiv-notice', role: 'status' }, notice, ' ', h('button', { type: 'button', 'aria-label': t('dismiss'), onClick: () => setNotice('') }, '×')),
         showSettings ? h(ReaderSettings, { sessionId, loadModelCatalog, paperId: paper?.id ?? null, t, onSave: voiceSettings, onClearTranslations: clearTranslationCache,
@@ -1387,11 +1536,11 @@ ${Array.from({ length: 38 }, (_, index) => `.dsh-arxiv-layout:has(.dsh-arxiv-cen
             onWheel: () => { speech.current.follow = false }, onTouchMove: () => { speech.current.follow = false } },
             h('article', { className: 'dsh-arxiv-paper' }, passage(heading, 'h1'), paper.sections.map(section => h('section', { key: section.id, tabIndex: -1, 'aria-label': section.title || undefined, 'data-section': section.id, 'data-paper-anchor': section.id },
               section.title && passage(titleBlock(section), `h${Math.min(4, Math.max(2, section.level + 1))}`), section.blocks.map(block => passage(block))))))) : h('div', { className: 'dsh-arxiv-empty', role: 'status' }, t(loading ? 'opening' : 'empty')),
-        !showSettings && player && h('div', { className: 'dsh-arxiv-player', role: 'group', 'aria-label': t('read') },
+        !showSettings && paper && player && h('div', { className: 'dsh-arxiv-player', role: 'group', 'aria-label': t('read') },
           h('span', { role: player.error ? 'alert' : 'status' }, player.error ?? t(phase)),
           button('previous', () => walk(-1), { disabled: playingIndex <= 0 }), button(phase === 'playing' || phase === 'preparing' ? 'pause' : phase === 'error' ? 'retry' : 'resume', pauseOrResume),
           button('next', () => walk(1), { disabled: playingIndex < 0 || playingIndex >= units.length - 1 }),
-          h('label', null, t('speed'), ' ', h('select', { value: rate, onChange: changeRate }, [0.75, 1, 1.25, 1.5, 1.75, 2].map(value => h('option', { key: value, value }, `${value}×`)))),
+          h('label', null, t('speed'), ' ', h('select', { value: rate, onChange: changeRate }, RATES.map(value => h('option', { key: value, value }, `${value}×`)))),
           button('follow', () => { speech.current.follow = true; go(player.id) }), button('stop', () => { cancelSpeech(); setPlayer(null) })))
     }
 
@@ -1413,12 +1562,13 @@ ${Array.from({ length: 38 }, (_, index) => `.dsh-arxiv-layout:has(.dsh-arxiv-cen
     }
 
     return {
-      inject: ['slots', 'locale', 'sidebarRight', 'remote', 'remote.models'],
+      inject: ['slots', 'locale', 'sidebarRight', 'remote', 'remote.models', 'sessions', 'workspaces', 'uiWorkspace', 'layout'],
       apply(ctx) {
         for (const [language, dictionary] of Object.entries(COPY)) ctx.effect(() => ctx.locale.register(NS, language, dictionary))
         const t = ctx.locale.bind(NS)
         const style = () => h('style', null, STYLES)
         const sidebar = ctx.sidebarRight
+        const chats = readerChats(ctx)
         // Use the same established RPC as the composer. Reloading this browser
         // bundle does not imply that a linked reader Host module was reloaded.
         async function loadModelCatalog() {
@@ -1438,16 +1588,12 @@ ${Array.from({ length: 38 }, (_, index) => `.dsh-arxiv-layout:has(.dsh-arxiv-cen
 
         function CentralReadingLayout(props) {
           const preset = usePreset(props)
-          const { sessionId, inputActions, t: text } = props
+          const { sessionId } = props
           const mainSession = React.useSyncExternalStore(
             React.useCallback(listener => sidebar.mounted.subscribe(listener), []),
             React.useCallback(() => sidebar.mounted.getSnapshot(), []),
           )
           const active = !!sessionId && sessionId === mainSession && preset === PRESET
-          const [chatHidden, setChatHidden] = useState(false)
-          const [paperWidth, setPaperWidth] = useState(60)
-          const viewport = useRef(null)
-          const drag = useRef(null)
           useEffect(() => {
             if (!active) return
             // Migrate the old right-pane Reader only when it is the active tab.
@@ -1456,10 +1602,18 @@ ${Array.from({ length: 38 }, (_, index) => `.dsh-arxiv-layout:has(.dsh-arxiv-cen
             if (old?.kind !== PRESET) return
             try { sidebar.hide(old.id); sidebar.close(old.id) } catch { /* The new central reader is independent. */ }
           }, [active, sessionId])
-          if (!active) return null
+          return active ? h(ReadingPane, { key: sessionId, sessionId, inputActions: props.inputActions, t: props.t }) : null
+        }
+
+        function ReadingPane({ sessionId, inputActions, t: text }) {
+          const [view] = useState(() => chats.pendingFor(sessionId)?.view ?? loadTabs(sessionId))
+          const [chatHidden, setChatHidden] = useState(false)
+          const [paperWidth, setPaperWidth] = useState(view.width)
+          const viewport = useRef(null)
+          const drag = useRef(null)
           const changeWidth = value => setPaperWidth(Math.round(Math.max(38, Math.min(75, value))))
           return h('div', { className: 'dsh-arxiv-center', ref: viewport, 'data-chat-hidden': chatHidden ? '' : undefined, 'data-paper-width': paperWidth },
-            style(), h(ReaderBoundary, { t: text, key: sessionId }, h(Reader, { sessionId, inputActions, t: text, chatHidden, setChatHidden, loadModelCatalog })),
+            style(), h(ReaderBoundary, { t: text }, h(Reader, { sessionId, inputActions, t: text, chatHidden, setChatHidden, loadModelCatalog, chats, view, paperWidth })),
             !chatHidden && h('div', { className: 'dsh-arxiv-divider', role: 'separator', tabIndex: 0, 'aria-orientation': 'vertical', 'aria-label': text('resize'), 'aria-valuemin': 38, 'aria-valuemax': 75, 'aria-valuenow': paperWidth,
               onPointerDown: e => { if (e.button === 0 && viewport.current) { drag.current = { x: e.clientX, pc: paperWidth, width: viewport.current.offsetWidth * 100 / paperWidth }; e.currentTarget.setPointerCapture(e.pointerId) } },
               onPointerMove: e => { if (drag.current?.width) changeWidth(drag.current.pc + (e.clientX - drag.current.x) / drag.current.width * 100) },

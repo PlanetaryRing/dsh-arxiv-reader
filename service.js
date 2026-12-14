@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto'
 import { promisify } from 'node:util'
 import { gzip, gunzip } from 'node:zlib'
 import { fetchPaperHtml, normalizeArxivInput, parsePaperHtml } from './paper.js'
-import { blockText, flattenBlocks, ReaderState, READER_PRESET, sectionTitleBlock, sourceBlock } from './reader-state.js'
+import { READER_PRESET } from './reader-preset.js'
+import { blockText, flattenBlocks, MAX_PAPERS, ReaderState, sectionTitleBlock, sourceBlock } from './reader-registry.js'
 import { createMediaCache, createDeepSeekTts, createSpeakableScript, MediaModelError, normalizeTtsLanguage, splitTtsText, translateInline, translationPlan, TtsError } from './media.js'
 
 const gzipAsync = promisify(gzip)
@@ -275,8 +276,9 @@ export function createReaderService(ctx, initial, options = {}) {
       if (!bytes) return undefined
       const entry = JSON.parse((await gunzipAsync(bytes, { maxOutputLength: PAPER_CACHE_MAX_HTML_BYTES })).toString('utf8'))
       if (!entry || typeof entry.html !== 'string' || typeof entry.id !== 'string' || !Number.isFinite(entry.fetchedAt)) return undefined
-      if (paperBase(entry.id) !== paperBase(reference.id)) return undefined
-      if (reference.id === paperBase(reference.id) && Date.now() - entry.fetchedAt > PAPER_CACHE_TTL_MS) return undefined
+      if (reference.id === paperBase(reference.id)) {
+        if (paperBase(entry.id) !== reference.id || Date.now() - entry.fetchedAt > PAPER_CACHE_TTL_MS) return undefined
+      } else if (entry.id !== reference.id) return undefined
       return entry
     } catch { return undefined }
   }
@@ -320,6 +322,41 @@ export function createReaderService(ctx, initial, options = {}) {
   function pickLanguage(value) {
     if (value == null) return config.targetLanguage
     return validateSettings({ targetLanguage: value }).targetLanguage
+  }
+
+  async function inheritReader(source, input, signal) {
+    const { ids, paperId, sectionId, blockId } = input
+    if (!Array.isArray(ids) || ids.length > MAX_PAPERS || new Set(ids).size !== ids.length ||
+        (ids.length ? !ids.includes(paperId) : paperId !== null) || ids.some(id => normalizeArxivInput(id).id !== id)) {
+      throw new ReaderError('invalid_request', 'Invalid reader tabs or active paper.')
+    }
+    const language = input.language == null ? null : pickLanguage(input.language)
+    const target = session(input.targetSessionId)
+    function checkHandoff() {
+      signal.throwIfAborted()
+      const workspace = workspaceOf(source)
+      const cwd = source.session.header?.cwd
+      const sameLocation = workspace ? workspace.sessionIds.includes(target.id)
+        : !workspaceOf(target) && typeof cwd === 'string' && cwd.trim() !== '' && cwd === target.session.header?.cwd
+      const boundary = ctx.agents.turnBoundaryOf(target.session)
+      if (source.id === target.id || session(source.id) !== source || session(target.id) !== target || !sameLocation ||
+          boundary.lastTurn !== 0 || boundary.openTurnStartSeq !== null || state.has(target.id)) {
+        throw new ReaderError('reader_conflict', 'Choose a new, empty reader session in the same workspace.', 409)
+      }
+    }
+    checkHandoff()
+    const tabs = await state.prepareTabs(source.id, ids, id => {
+      signal.throwIfAborted()
+      // A missing unversioned tab could now resolve to a different revision.
+      if (id === paperBase(id)) throw new ReaderError('reader_unavailable', 'Reopen this paper with an exact version before starting a new chat.', 409)
+      return loadPaper(source, normalizeArxivInput(id), signal)
+    })
+    // Restoring a missing paper may have yielded to navigation, disposal or a turn.
+    checkHandoff()
+    if (!state.inherit(source.id, target.id, tabs, { paperId, sectionId, blockId, language })) {
+      throw new ReaderError('reader_unavailable', 'Could not restore all paper tabs in the new session.', 409)
+    }
+    return { ok: true }
   }
 
   const translationClears = new Map()
@@ -563,6 +600,7 @@ export function createReaderService(ctx, initial, options = {}) {
     }
     const agent = session(input.sessionId)
     switch (input.action) {
+      case 'inherit_reader': return inheritReader(agent, input, signal)
       case 'paper': {
         const reference = normalizeArxivInput(input.paper)
         const known = state.paper(agent.id, reference.id)

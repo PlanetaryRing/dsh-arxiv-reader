@@ -122,6 +122,122 @@ test('a question keeps the admitted paper after tab switches and closure', () =>
   assert.match(state.inspect('a', 7, {}).error, /no paper snapshot/i)
 })
 
+function handoffHarness(options = {}) {
+  const { ctx, reader } = fakeHarness()
+  const target = { id: 'new', session: { preset: 'arxiv-reader' } }
+  const get = ctx.agents.get
+  ctx.agents.get = id => id === target.id ? target : get(id)
+  const boundary = { lastTurn: 0, openTurnStartSeq: null }
+  ctx.agents.turnBoundaryOf = s => s === target.session ? boundary : { lastTurn: 1, openTurnStartSeq: null }
+  ctx.workspaceRegistry.list = () => [{ id: 'work', sessionIds: [reader.id, target.id] }]
+  const service = createReaderService(ctx, {}, { fetchPaper: async () => assert.fail('unexpected download'), ...options })
+  const inherit = (overrides = {}, signal = allow) => service.dispatch({
+    action: 'inherit_reader', sessionId: reader.id, targetSessionId: target.id,
+    ids: [fixture.id], paperId: fixture.id, sectionId: 's1', blockId: 'p1', language: 'zh', ...overrides,
+  }, signal)
+  return { ctx, reader, target, boundary, state: service.state, inherit }
+}
+
+test('new chat uses the submitted tab order and position without inheriting the source turn', async () => {
+  const { reader, target, state, inherit } = handoffHarness()
+  for (const paper of [fixture, other, cachePaper]) state.open(reader.id, paper)
+  state.update(reader.id, { paperId: other.id })
+  state.snapshot(reader.id, 1)
+  state.close(reader.id, cachePaper.id)
+  assert.deepEqual(await inherit({ ids: [other.id, fixture.id] }), { ok: true })
+  assert.equal(state.paper(target.id, fixture.id), fixture)
+  assert.match(state.inspect(target.id, 1).error, /no paper snapshot/i)
+  state.snapshot(target.id, 1)
+  assert.deepEqual(state.inspect(target.id, 1).position, { paperId: fixture.id, sectionId: 's1', blockId: 'p1', language: 'zh' })
+  assert.deepEqual(state.inspect(target.id, 1, { action: 'open_tabs' }).map(p => p.id), [other.id, fixture.id])
+  assert.equal(state.inspect(target.id, 1, { action: 'section' }).blocks[0].text, 'Hello')
+  state.close(target.id, other.id)
+  state.close(reader.id, fixture.id)
+  assert.equal(state.paper(target.id, fixture.id), fixture)
+  assert.equal(state.paper(reader.id, other.id), other)
+  assert.equal(state.inspect(reader.id, 1).id, other.id)
+  assert.equal(state.inspect(reader.id, 1, { action: 'open_tabs' }).length, 3)
+  state.forget(reader.id)
+  assert.equal(state.snapshot(target.id, 2).paperId, fixture.id)
+})
+
+test('repeated handoffs count shared paper bytes once and preserve the source at the session limit', async () => {
+  const state = new ReaderState()
+  const paper = { ...fixture, title: 'X'.repeat(2 * 1024 * 1024) }
+  state.open('source', paper)
+  state.update('source', { paperId: paper.id })
+  state.snapshot('source', 7)
+  for (let i = 0; i < 40; i++) {
+    const tabs = await state.prepareTabs('source', [paper.id], () => assert.fail('source was evicted'))
+    assert.ok(state.inherit('source', `copy${i}`, tabs, { paperId: paper.id }))
+  }
+  assert.equal(state.has('copy0'), false)
+  assert.equal(state.has('copy1'), true)
+  assert.equal(state.inspect('source', 7).id, paper.id)
+})
+
+test('handoff refuses other presets, different workspaces, started turns and existing reader state', async () => {
+  const { reader, target, state, ctx, boundary, inherit } = handoffHarness()
+  state.open(reader.id, fixture)
+  await assert.rejects(inherit({ sessionId: 'standard' }), { code: 'no_reader_session' })
+  await assert.rejects(inherit({ targetSessionId: 'standard' }), { code: 'no_reader_session' })
+  await assert.rejects(inherit({ targetSessionId: reader.id }), { code: 'reader_conflict' })
+  await assert.rejects(inherit({ ids: [fixture.id, fixture.id] }), { code: 'invalid_request' })
+  await assert.rejects(inherit({ paperId: other.id }), { code: 'invalid_request' })
+  const list = ctx.workspaceRegistry.list
+  ctx.workspaceRegistry.list = () => [{ id: 'a', sessionIds: [reader.id] }, { id: 'b', sessionIds: [target.id] }]
+  await assert.rejects(inherit(), { code: 'reader_conflict' })
+  ctx.workspaceRegistry.list = list
+  boundary.lastTurn = 1
+  await assert.rejects(inherit(), { code: 'reader_conflict' })
+  boundary.lastTurn = 0; boundary.openTurnStartSeq = 1
+  await assert.rejects(inherit(), { code: 'reader_conflict' })
+  boundary.openTurnStartSeq = null
+  assert.equal(state.has(target.id), false)
+  state.open(target.id, other)
+  await assert.rejects(inherit(), { code: 'reader_conflict' })
+  assert.equal(state.paper(target.id, other.id), other)
+  assert.equal(state.paper(target.id, fixture.id), undefined)
+})
+
+test('ungrouped handoff requires matching nonempty session directories, even with no tabs', async () => {
+  const { reader, target, state, ctx, inherit } = handoffHarness()
+  ctx.workspaceRegistry.list = () => []
+  const empty = { ids: [], paperId: null, language: null }
+  await assert.rejects(inherit(empty), { code: 'reader_conflict' })
+  reader.session.header = { cwd: '/one' }; target.session.header = { cwd: '/two' }
+  await assert.rejects(inherit(empty), { code: 'reader_conflict' })
+  target.session.header.cwd = reader.session.header.cwd
+  assert.deepEqual(await inherit(empty), { ok: true })
+  state.snapshot(target.id, 1)
+  assert.deepEqual(state.inspect(target.id, 1, { action: 'open_tabs' }), [])
+})
+
+test('reloading an evicted tab is atomic and rechecks the new chat after I/O', async () => {
+  let restore = () => { throw new Error('offline') }
+  const { reader, target, state, boundary, inherit } = handoffHarness({ fetchPaper: async id => {
+    assert.equal(id, other.id)
+    return restore()
+  } })
+  state.open(reader.id, fixture)
+  const copy = () => inherit({ ids: [fixture.id, other.id] })
+  await assert.rejects(copy(), /offline/)
+  restore = () => ({ ...other, id: '2401.01235v2' })
+  await assert.rejects(copy(), { code: 'reader_unavailable' })
+  const cancel = new AbortController()
+  restore = () => { cancel.abort(); return other }
+  await assert.rejects(inherit({ ids: [fixture.id, other.id] }, cancel.signal), { name: 'AbortError' })
+  restore = () => { boundary.lastTurn = 1; return other }
+  await assert.rejects(copy(), { code: 'reader_conflict' })
+  assert.equal(state.has(target.id), false)
+  assert.equal(state.paper(reader.id, fixture.id), fixture)
+  boundary.lastTurn = 0
+  restore = () => other
+  assert.deepEqual(await copy(), { ok: true })
+  assert.equal(state.paper(target.id, other.id), other)
+  assert.equal(state.paper(reader.id, other.id), undefined)
+})
+
 test('service keeps paper reads scoped to a reader session and reads the translated view', async () => {
   const { ctx } = fakeHarness()
   const words = []

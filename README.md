@@ -6,6 +6,7 @@
 
 - 输入 arXiv ID 或 `https://arxiv.org/abs/…`、`/html/…`、`/pdf/…`。插件只读取 canonical HTML；没有 HTML 时可以在原站打开 PDF，不解析 PDF。同一论文的 HTML 会压缩缓存在工作区 `.dsh-arxiv-reader/paper`，再次打开不再联网；带版本号的地址长期复用，不带版本号的地址 7 天后重新拉取，缓存按 LRU 限制在 256 MiB，只读或无工作区时不写缓存。要清空论文缓存，删除该 `paper` 目录即可。
 - 在正文上点右键，或在正文聚焦时按 **Shift+F10**，可打开目录、翻译、朗读等论文操作。触屏也可点页头的 **⋯（更多操作）**；链接和图片保留浏览器原生菜单。
+- **换个话题，不换论文**：点阅读器顶部「收起对话」旁的 **新建对话**（窄屏为带加号的对话气泡）。新会话沿用当前工作区与阅读模式，保留论文标签、阅读位置、原文/译文视图、已完成译文和分栏宽度，朗读暂停在当前段落。不会复制聊天记录、工具历史或草稿。两边的标签和位置之后各自独立，已有消息的旧对话可从侧栏返回。DSH 默认隐藏不在当前窗口的空白会话。
 - 选中论文文字，再从菜单选择 **引用到对话**。插件只将内容填到当前原生草稿，不发送。模型可用只读 `arxiv_paper` 查询本轮开始时打开的论文、阅读位置、目录、正文、公式和图注；首次开始推理后切换标签不会串页。尚不支持把页面截图作为模型输入。
 - **联网检索**：在新建的阅读会话中试问「这篇论文有官方代码吗？请核对来源并给出链接」。助手可用 DSH 原生 `web_search` 搜索、`web_fetch` 读取网页，沿用 DSH 的「网页搜索与获取设置」、凭据和计费方式。解释当前段落时默认不联网，也可以明确要求「只依据论文原文回答」。
 - **翻译** 切换为纯译文，优先当前节，并按「预取后续节数」（0–10，默认 1）在滚动接近下一节时提前翻译后续章节；翻译请求最多 3 路并发，预取章节与当前节并行推进，**翻译整篇** 才翻剩余全文。原文和译文共用段落定位，保留公式、图和引用结构。切入译文视图时先回填已缓存译文，再只为未命中的段落请求模型，因此重新打开论文通常可以秒开。每段右侧悬停出现的箭头按钮可 **重新翻译这一段**：后台按 `force` 跳过缓存重译并原子覆盖写回，期间保留旧译文；失败时保留旧译文并给出可关闭的错误提示。可在正文菜单或页头 **⋯** 查看翻译进度；卡住时选 **重试未完成**，保留成功译文并重试本节。
@@ -17,6 +18,8 @@
 先在此目录运行 `npm ci --ignore-scripts`，再通过 DSH 插件管理器添加此目录。DSH 会链接本地目录，不会替本地目录安装依赖。无需重建 Web 界面。源码测试：安装依赖后运行 `npm test`；测试使用模拟的 arXiv、模型与 TTS，并不消耗 API 额度。Windows 的 DSH 沙箱下，可用 `node --experimental-test-isolation=none --test test/*.test.js` 避免测试运行器创建子进程。
 
 ---
+
+**New chat:** Use the speech bubble with a plus in the reader header to start a fresh conversation in the same workspace and reader mode. The new chat keeps the open papers, reading positions, translated passages and split width, with narration paused. Messages and drafts stay behind. Each chat then maintains its own tabs and positions.
 
 **Web research:** In a new reader session, ask “Is there an official implementation? Verify it and link the source.” The assistant uses DSH’s `web_search` and `web_fetch` with the configured providers, credentials and billing. Passage explanations default to the paper alone.
 

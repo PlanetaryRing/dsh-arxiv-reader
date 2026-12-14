@@ -1,4 +1,4 @@
-import { READER_PRESET } from './reader-state.js'
+import { READER_PRESET } from './reader-preset.js'
 
 export const inject = ['tools', 'agents', 'agentPresets', 'arxivReader']
 const ACTIONS = ['current', 'open_tabs', 'outline', 'section']
