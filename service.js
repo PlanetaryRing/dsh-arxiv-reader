@@ -15,6 +15,15 @@ const PAPER_CACHE_TTL_MS = 7 * 86_400_000
 // must not be able to inflate past it before parsing.
 const PAPER_CACHE_MAX_HTML_BYTES = 16 * 1024 * 1024
 
+// Match the browser's fingerprintOf on the original, untranslated block. This
+// is a stale-view check, not authentication; text always comes from the Host.
+function passageFingerprint(block) {
+  const text = JSON.stringify(block)
+  let value = 2166136261
+  for (let index = 0; index < text.length; index++) value = Math.imul(value ^ text.charCodeAt(index), 16777619)
+  return (value >>> 0).toString(16)
+}
+
 export class ReaderError extends Error {
   constructor(code, message, status = 400) {
     super(message)
@@ -676,6 +685,9 @@ export function createReaderService(ctx, initial, options = {}) {
       }
       case 'speech': {
         const block = getBlock(agent.id, input.paperId, input.blockId)
+        if (input.sourceFingerprint !== undefined && input.sourceFingerprint !== passageFingerprint(block)) {
+          throw new ReaderError('speech_passage', 'This passage has changed. Reopen the paper before reading aloud.', 409)
+        }
         return getSpeech(agent, block, input.paperId, input.language == null ? undefined : pickLanguage(input.language), signal, input.prefetch === true)
       }
       case 'clear_translations': return clearTranslations(agent, input.paperId == null ? null : input.paperId)

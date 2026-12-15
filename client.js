@@ -24,6 +24,7 @@ window.__ModuleLoader__.load({
       imageLoading: '正在加载插图…', imageFailed: '插图未能加载', imageRetry: '重新加载插图', imageSize: '插图超过 12 MiB', imageLink: '打开链接',
       imageDirect: '正在从 arXiv 加载原图…', imageOpen: '查看原图', imageTimeout: '插图下载超时', imageNetwork: '未能下载插图', imageDecode: '浏览器无法显示这张图',
       preparing: '正在生成朗读稿和音频…', speech_timeout: '准备音频超时。请重试，或换一段较短的文字。', speech_failed: '未能准备音频，请重试或跳到下一段。',
+      speech_restore: '未能恢复这篇论文。请重试，或在上方重新打开论文。', speech_passage: '找不到原来的段落。请重新打开论文并选择朗读起点。',
       narration_model_required: '尚未选择可用的朗读稿模型。请在阅读器设置中选择模型，或切换对话模型。', narration_failed: '朗读稿模型调用失败。请检查阅读器设置中的朗读稿模型，或切换对话模型后重试。', narration_auth: '朗读稿模型鉴权失败。请检查所用模型供应商的凭据。', narration_busy: '朗读稿模型达到请求限制，请稍后重试。', narration_quota: '朗读稿模型额度不足，请检查该模型供应商的账户。', narration_timeout: '生成朗读稿超时，请重试或换一段较短的文字。', narration_output: '朗读稿模型没有返回可朗读的纯文本。请重试，或跳到下一段。',
       tts_auth: 'DeepSeek 语音合成的 API Key 无效。请在 DSH「设置 → 模型 → DeepSeek」检查密钥。', tts_forbidden: 'DeepSeek 语音合成拒绝访问（403）。请检查开放平台账户或 API Key 的权限。', tts_balance: 'DeepSeek 语音合成返回 402，请检查开放平台余额。', tts_input: 'DeepSeek 语音合成拒绝了这段文字（400）。请试试下一段。', tts_busy: 'DeepSeek 语音合成繁忙或达到并发限制，请稍后重试。', tts_timeout: 'DeepSeek 语音合成超时，请重试或换一段较短的文字。', tts_network: '无法连接 DeepSeek 语音合成服务，请检查 DSH 服务所在机器的网络。', tts_audio: 'DeepSeek 返回的音频不完整或格式不符，请重试。', tts_failed: 'DeepSeek 语音合成失败，请重试。',
       narration_translation: '这段译文尚不可用，未开始朗读。请重试翻译，或切到原文朗读。', audio_limit: '这段的音频超过长度限制，请跳到下一段。', empty_passage: '这段没有可朗读内容，请跳到下一段。', busy: '阅读器任务正在排队，请稍后重试。',
@@ -32,6 +33,7 @@ window.__ModuleLoader__.load({
       imageLoading: 'Loading figure…', imageFailed: 'Figure unavailable', imageRetry: 'Reload image', imageSize: 'Figure exceeds 12 MiB', imageLink: 'Open link',
       imageDirect: 'Loading directly from arXiv…', imageOpen: 'View original', imageTimeout: 'Figure download timed out', imageNetwork: 'Could not download figure', imageDecode: 'The browser could not display this image',
       preparing: 'Preparing narration and audio…', speech_timeout: 'Audio preparation timed out. Retry or choose a shorter passage.', speech_failed: 'Could not prepare audio. Retry or skip to the next passage.',
+      speech_restore: 'Could not restore this paper. Retry or reopen it in the reader.', speech_passage: 'The original passage could not be found. Reopen the paper and select a starting point.',
       narration_model_required: 'Choose a narration model in Reader Settings or select a conversation model.', narration_failed: 'The narration model request failed. Check the model in Reader Settings or switch the conversation model.', narration_auth: 'Narration model authentication failed. Check the model provider credentials.', narration_busy: 'The narration model is rate limited. Try again shortly.', narration_quota: 'The narration model has insufficient quota. Check the model provider account.', narration_timeout: 'Generating the narration script timed out. Retry or choose a shorter passage.', narration_output: 'The narration model did not return readable plain text. Retry or skip this passage.',
       tts_auth: 'The DeepSeek TTS API key is invalid. Check Settings → Models → DeepSeek.', tts_forbidden: 'DeepSeek TTS denied access (403). Check your platform account and API key permissions.', tts_balance: 'DeepSeek TTS returned HTTP 402. Check your platform balance.', tts_input: 'DeepSeek TTS rejected this text (400). Try the next passage.', tts_busy: 'DeepSeek TTS is busy or rate limited. Try again shortly.', tts_timeout: 'DeepSeek TTS timed out. Retry or choose a shorter passage.', tts_network: 'Could not connect to DeepSeek TTS. Check the DSH host network.', tts_audio: 'DeepSeek TTS returned incomplete or unsupported audio. Please retry.', tts_failed: 'DeepSeek speech synthesis failed. Please retry.',
       narration_translation: 'This passage has no usable translation yet. Retry translation or read the original.', audio_limit: 'This passage exceeded the audio size limit. Try the next passage.', empty_passage: 'This passage has no text to read aloud. Try the next passage.', busy: 'The reader is busy. Try again shortly.',
@@ -298,6 +300,8 @@ ${Array.from({ length: 38 }, (_, index) => `.dsh-arxiv-layout:has(.dsh-arxiv-cen
     }
     const uiError = (error, t) => ({ invalid_input: t('invalidInput'), html_unavailable: t('noHtml'), network_error: t('network'), timeout: t('network'), no_reader_session: t('notReady'), unsupported_language: t('ttsLanguage'), TTS_UNSUPPORTED_LANGUAGE: t('ttsLanguage'), tts_key_required: t('keyMissing') })[error?.code] ?? error?.message ?? t('error')
     function speechError(error, t) {
+      if (error?.code === 'speech_restore' || error?.code === 'speech_passage') return t(error.code)
+      if (error?.code === 'no_block' || error?.code === 'no_paper') return t('speech_passage')
       if (SPEECH_ERRORS.has(error?.code)) return t(error.code)
       if (error?.code === 'tts_key_required' || error?.code === 'unsupported_language' || error?.code === 'no_reader_session') return uiError(error, t)
       return t(error?.status === 504 ? 'speech_timeout' : 'speech_failed')
@@ -451,12 +455,44 @@ ${Array.from({ length: 38 }, (_, index) => `.dsh-arxiv-layout:has(.dsh-arxiv-cen
       })
     }
     function textOf(tokens = []) { return tokens.map(x => x.text ?? x.alt ?? (x.type === 'break' ? '\n' : textOf(x.children))).join('') }
+    const paperTitleBlock = paper => ({ id: 'paper:title', type: 'section-title', inlines: [{ type: 'text', text: paper.title }] })
     const titleBlock = (section) => ({ id: `${section.id}:heading`, type: 'section-title', inlines: [{ type: 'text', text: section.title }] })
     function sectionUnits(section) {
       const units = section.title ? [titleBlock(section)] : []
       const visit = (blocks) => { for (const block of blocks) { if (block.type === 'list') for (const item of block.items) visit(item.blocks); else units.push(block) } }
       visit(section.blocks)
       return units
+    }
+    // The Host registry can disappear while a reader remains mounted. Only a
+    // foreground lookup miss is safe to replay: it precedes all paid work.
+    async function requestSpeech(args, job, pending, getPosition) {
+      const { signal } = pending.cancel
+      const input = { ...args, sourceFingerprint: fingerprintOf(job.block) }
+      try { return await request('speech', input, signal) }
+      catch (error) {
+        signal.throwIfAborted()
+        if (!pending.foreground || !['no_block', 'no_paper'].includes(error.code)) throw error
+      }
+      const { sessionId, paperId } = args
+      let restored
+      try { restored = await request('paper', { sessionId, paper: paperId }, signal) }
+      catch (error) {
+        signal.throwIfAborted()
+        if (error.code === 'no_reader_session') throw error
+        throw Object.assign(new Error('Paper restore failed'), { code: 'speech_restore' })
+      }
+      signal.throwIfAborted()
+      const section = restored.sections?.find(item => item.id === job.sectionId)
+      const block = args.blockId === 'paper:title' ? paperTitleBlock(restored)
+        : section && sectionUnits(section).find(item => item.id === args.blockId)
+      if (restored.id !== paperId || !block || JSON.stringify(block) !== JSON.stringify(job.block)) {
+        throw Object.assign(new Error('Passage changed'), { code: 'no_block' })
+      }
+      // Restore the actual viewport, not a prefetched or off-screen paragraph.
+      const position = getPosition()
+      if (position) await request('position', { sessionId, paperId, ...position, language: args.language }, signal).catch(() => {})
+      signal.throwIfAborted()
+      return request('speech', { ...input, prefetch: false }, signal)
     }
     function readable(block) {
       if (block.type === 'math') return !!block.math.text
@@ -959,7 +995,7 @@ ${Array.from({ length: 38 }, (_, index) => `.dsh-arxiv-layout:has(.dsh-arxiv-cen
         setNotice(t(inputActions?.insertQuote(text) ? 'quoted' : 'quoteFailed'))
       }, [chatHidden, inputActions, t])
       const units = useMemo(() => !paper ? [] : [
-        { sectionId: paper.sections[0]?.id, block: { id: 'paper:title', type: 'section-title', inlines: [{ type: 'text', text: paper.title }] } },
+        { sectionId: paper.sections[0]?.id, block: paperTitleBlock(paper) },
         ...paper.sections.flatMap(section => /^(?:\s*\d+[.\s]*)?(references|bibliography|参考文献)$/iu.test(section.title.trim())
           ? [] : sectionUnits(section).filter(readable).map(block => ({ sectionId: section.id, block }))),
       ], [paper])
@@ -1433,14 +1469,23 @@ ${Array.from({ length: 38 }, (_, index) => `.dsh-arxiv-layout:has(.dsh-arxiv-cen
         const key = job.block.id
         const engine = speech.current
         const saved = engine.requests.get(key)
-        if (saved) return saved.promise
+        if (saved) {
+          if (!prefetch) saved.foreground = true
+          return saved.promise
+        }
         const cancel = new AbortController()
-        const promise = request('speech', { sessionId, paperId: current.activeId, blockId: key, language: current.target, prefetch }, cancel.signal)
+        const pending = { cancel, foreground: !prefetch }
+        const args = { sessionId, paperId: current.activeId, blockId: key, language: current.target, prefetch }
+        const promise = requestSpeech(args, job, pending, () => {
+          const anchor = visiblePassage()
+          return anchor && { sectionId: anchor.sectionId, blockId: anchor.id }
+        })
           .then(value => {
             if (!Array.isArray(value.waves) || value.waves.length === 0) throw new Error('No audio')
             return value.waves
           }).catch((error) => { if (engine.requests.get(key)?.cancel === cancel) engine.requests.delete(key); throw error })
-        engine.requests.set(key, { cancel, promise })
+        pending.promise = promise
+        engine.requests.set(key, pending)
         // Prefetch must not create an unhandled rejection before playback reaches it.
         if (prefetch) promise.catch(() => {})
         return promise
@@ -1624,7 +1669,7 @@ ${Array.from({ length: 38 }, (_, index) => `.dsh-arxiv-layout:has(.dsh-arxiv-cen
         return h('div', { key: block.id, className: 'dsh-arxiv-block', 'data-block': block.id, 'data-redoing': redoing ? '' : undefined }, content, control, redoError)
       }
       const button = (label, onClick, props = {}) => h('button', { type: 'button', onClick, ...props }, t(label))
-      const heading = { id: 'paper:title', type: 'section-title', inlines: [{ type: 'text', text: paper?.title }] }
+      const heading = paper && paperTitleBlock(paper)
       function openPaperMenu(event) {
         if (creating) return
         if (event.target.closest?.('a,img,button,input,select,textarea')) return

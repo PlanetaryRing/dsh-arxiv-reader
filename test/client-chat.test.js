@@ -2,6 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import vm from 'node:vm'
+import { parsePaperHtml } from '../paper.js'
+import { createReaderService } from '../service.js'
 
 // The browser bundle has no module exports. Expose just its non-UI helpers in
 // this test realm, without rendering a component or opening a real DSH chat.
@@ -20,7 +22,7 @@ function harness() {
       return { ok: true, json: async () => ({ ok: true }) }
     },
   }
-  vm.runInNewContext(source.replace('factory(require) {', '$& globalThis.helpers = { readerChats, loadTabs, request, originalImageUrl, imageLoadPlan };'), scope)
+  vm.runInNewContext(source.replace('factory(require) {', '$& globalThis.helpers = { readerChats, loadTabs, request, originalImageUrl, imageLoadPlan, requestSpeech, speechError, sectionUnits, fingerprintOf };'), scope)
   const plugin = client.factory(() => ({ Component: class {} }))
   const items = [{ workspaceId: 'wrong', sessionIds: [] }, { workspaceId: 'work', sessionIds: ['original'] }]
   const session = { openState: 'open', blank: true }
@@ -111,6 +113,106 @@ test('navigation elsewhere, failure to open, or rejected handoff never replaces 
     assert.equal(chats.pendingFor('fresh'), null)
     assert.equal(log.includes('fresh'), false)
   }
+})
+
+const speechPaper = parsePaperHtml(`<article><h1>Example</h1><section id="S1"><h2>Introduction</h2>
+  <p id="p1">First paragraph.</p><ul><li><p id="p2">Second paragraph.</p></li></ul></section></article>`, '2406.13352v3')
+const speechArgs = { sessionId: 'original', paperId: speechPaper.id, blockId: 'p1', language: null, prefetch: false }
+const speechJob = { sectionId: 'S1', block: speechPaper.sections[0].blocks[0] }
+const missing = () => Response.json({ error: { code: 'no_block' } }, { status: 404 })
+
+test('speech reopens a forgotten Host tab once, restores the viewport, and only synthesizes once per passage', async () => {
+  const { scope, log } = harness()
+  const agent = { id: 'original', session: {}, model: { current: () => ({ provider: 'test', model: 'test' }) } }
+  const calls = []
+  const service = createReaderService({
+    agents: { get: id => id === agent.id ? agent : undefined }, agentPresets: { presetForSession: () => 'arxiv-reader' },
+    workspaceRegistry: { list: () => [] }, get: key => key === 'credentials' ? { resolve: async () => ({ value: 'mock' }) } : undefined,
+  }, {}, {
+    fetchPaper: async id => { assert.equal(id, speechPaper.id); return speechPaper },
+    generate: async (_ctx, { prompt }) => prompt.includes('"targetLanguage"') ? '译文' : 'Narrated.',
+    tts: async ({ language }) => { calls.push(language); return Buffer.from('audio') },
+  })
+  scope.fetch = async (_url, { body, signal }) => {
+    const args = JSON.parse(body)
+    log.push(args)
+    try { return Response.json(await service.dispatch(args, signal)) }
+    catch (error) { return Response.json({ error: { code: error.code } }, { status: error.status ?? 500 }) }
+  }
+  const jobs = [{ id: 'paper:title', type: 'section-title', inlines: [{ type: 'text', text: speechPaper.title }] },
+    ...scope.helpers.sectionUnits(speechPaper.sections[0])]
+  assert.deepEqual(jobs.map(b => b.id), ['paper:title', 'S1:heading', 'p1', 'p2'])
+  const position = { sectionId: 'S1', blockId: 'p1' }
+  for (const block of jobs) {
+    service.state.forget(agent.id)
+    log.length = 0
+    const language = block.id === 'p2' ? 'zh' : null
+    const args = { ...speechArgs, blockId: block.id, language }
+    const audio = await scope.helpers.requestSpeech(args, { sectionId: 'S1', block },
+      { cancel: new AbortController(), foreground: true }, () => position)
+    assert.equal(Buffer.from(audio.waves[0], 'base64').toString(), 'audio')
+    const speech = { ...args, action: 'speech', sourceFingerprint: scope.helpers.fingerprintOf(block) }
+    assert.deepEqual(log, [speech, { action: 'paper', sessionId: agent.id, paper: speechPaper.id },
+      { action: 'position', sessionId: agent.id, paperId: speechPaper.id, ...position, language }, speech])
+    assert.equal(service.state.snapshot(agent.id, 1).blockId, 'p1')
+  }
+  assert.deepEqual(calls, [undefined, undefined, undefined, 'zh'])
+  log.length = 0
+  await scope.helpers.requestSpeech(speechArgs, speechJob, { cancel: new AbortController(), foreground: true }, () => null)
+  assert.deepEqual(log.map(r => r.action), ['speech'])
+
+  // A refresh may leave an updated paper registered under the same ID. Both
+  // a manual retry and a subsequent prefetch must reject the stale selection.
+  const updated = structuredClone(speechPaper)
+  updated.sections[0].blocks[0].inlines[0].text = 'Changed text.'
+  service.state.open(agent.id, updated)
+  for (const prefetch of [false, true]) {
+    await assert.rejects(scope.helpers.requestSpeech({ ...speechArgs, prefetch }, speechJob,
+      { cancel: new AbortController(), foreground: !prefetch }, () => null), { code: 'speech_passage', status: 409 })
+  }
+  assert.equal(calls.length, 5)
+  assert.deepEqual(log.map(r => r.action), ['speech', 'speech', 'speech'])
+})
+
+test('missing passage recovery is bounded and never reads a changed revision or different text', async () => {
+  const { scope, log } = harness()
+  const changed = structuredClone(speechPaper)
+  changed.sections[0].blocks[0].inlines[0].text = 'Not the selected text.'
+  for (const restored of [changed, { ...speechPaper, id: '2406.13352v4' }, { ...speechPaper, sections: [] }, speechPaper]) {
+    log.length = 0
+    scope.fetch = async (_url, { body }) => {
+      const { action } = JSON.parse(body)
+      log.push(action)
+      return action === 'paper' ? Response.json(restored) : missing()
+    }
+    await assert.rejects(scope.helpers.requestSpeech(speechArgs, speechJob, { cancel: new AbortController(), foreground: true }, () => null), { code: 'no_block' })
+    assert.deepEqual(log, restored === speechPaper ? ['speech', 'paper', 'speech'] : ['speech', 'paper'])
+  }
+  assert.equal(scope.helpers.speechError({ code: 'no_block' }, key => key), 'speech_passage')
+})
+
+test('background preloads, canceled restores and TTS errors do not trigger extra speech calls', async () => {
+  const { scope, log } = harness()
+  const pending = { cancel: new AbortController(), foreground: false }
+  const speak = () => scope.helpers.requestSpeech({ ...speechArgs, prefetch: true }, speechJob, pending, () => null)
+  scope.fetch = async (_url, { body }) => { log.push(JSON.parse(body).action); return missing() }
+  await assert.rejects(speak(), { code: 'no_block' })
+  assert.deepEqual(log, ['speech'])
+  pending.foreground = true
+  log.length = 0
+  scope.fetch = async (_url, { body }) => { log.push(JSON.parse(body).action); return Response.json({ error: { code: 'tts_timeout' } }, { status: 504 }) }
+  await assert.rejects(speak(), { code: 'tts_timeout' })
+  assert.deepEqual(log, ['speech'])
+  log.length = 0
+  scope.fetch = async (_url, { body }) => {
+    const { action } = JSON.parse(body)
+    log.push(action)
+    if (action !== 'paper') return missing()
+    pending.cancel.abort()
+    return Response.json(speechPaper)
+  }
+  await assert.rejects(speak(), { name: 'AbortError' })
+  assert.deepEqual(log, ['speech', 'paper'])
 })
 
 test('image requests use the existing authenticated reader endpoint and handle binary and JSON responses', async () => {
