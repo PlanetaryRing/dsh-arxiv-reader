@@ -252,7 +252,9 @@ ${Array.from({ length: 38 }, (_, index) => `.dsh-arxiv-layout:has(.dsh-arxiv-cen
             const list = ctx.workspaces.list.getSnapshot()
             if (list.phase !== 'ready') throw new Error('Workspace not ready')
             const workspace = list.items.find(item => item.sessionIds.includes(sessionId))
-            const location = workspace ? { workspaceId: workspace.workspaceId } : { cwd: ctx.sessions.list.getSnapshot().byId[sessionId]?.cwd }
+            // An ungrouped session may have moved since its header was written.
+            const location = workspace ? { workspaceId: workspace.workspaceId }
+              : { cwd: ctx.sessions.binding(sessionId)?.session.workingDirectory() }
             if (!location.workspaceId && !location.cwd) throw new Error('Missing reader location')
             // No sessionId: unlike startSession, this cannot reuse a blank with an existing draft.
             const id = await ctx.sessions.create({ ...location, agentPreset: PRESET })
@@ -1756,7 +1758,7 @@ ${Array.from({ length: 38 }, (_, index) => `.dsh-arxiv-layout:has(.dsh-arxiv-cen
     }
 
     return {
-      inject: ['slots', 'locale', 'sidebarRight', 'remote', 'remote.models', 'sessions', 'workspaces', 'uiWorkspace', 'layout'],
+      inject: ['slots', 'locale', 'sidebarRight', 'remote', 'remote:models', 'sessions', 'workspaces', 'uiWorkspace', 'layout'],
       apply(ctx) {
         for (const [language, dictionary] of Object.entries(COPY)) ctx.effect(() => ctx.locale.register(NS, language, dictionary))
         const t = ctx.locale.bind(NS)
@@ -1821,7 +1823,7 @@ ${Array.from({ length: 38 }, (_, index) => `.dsh-arxiv-layout:has(.dsh-arxiv-cen
             ({ children, renderSlot }) => h('div', { className: 'dsh-arxiv-layout', style: { display: 'contents' } }, renderSlot(READER_SEAT, {}), children))
           yield ctx.slots.register({ name: READER_SEAT, locale: NS }, CentralReadingLayout)
         })
-        ctx.slots.inject('settings.section', () => ctx.slots.register({ name: 'settings.section', id: PRESET, order: 20, label: () => t('name'), locale: NS }, props => h(React.Fragment, null, style(), h(ReaderSettings, { t: props.t, loadModelCatalog }))))
+        ctx.slots.inject('settings.section', () => ctx.slots.register({ name: 'settings.section', id: PRESET, order: 21, label: () => t('name'), locale: NS }, props => h(React.Fragment, null, style(), h(ReaderSettings, { t: props.t, loadModelCatalog }))))
       },
     }
   },

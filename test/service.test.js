@@ -41,7 +41,7 @@ function fakeHarness() {
   const ctx = {
     agents: { get: id => agents.get(id), turnBoundaryOf: () => ({ lastTurn: 1 }) },
     agentPresets: { presetForSession: session => session.preset },
-    workspaceRegistry: { list: () => [] },
+    workspaceRegistry: { resolveBySession: () => undefined },
     get: key => ({ credentials: { resolve: async () => ({ value: 'key-for-fixture' }), describe: async () => ({ configured: true }) } })[key],
   }
   return { ctx, reader }
@@ -129,7 +129,7 @@ function handoffHarness(options = {}) {
   ctx.agents.get = id => id === target.id ? target : get(id)
   const boundary = { lastTurn: 0, openTurnStartSeq: null }
   ctx.agents.turnBoundaryOf = s => s === target.session ? boundary : { lastTurn: 1, openTurnStartSeq: null }
-  ctx.workspaceRegistry.list = () => [{ id: 'work', sessionIds: [reader.id, target.id] }]
+  ctx.workspaceRegistry.resolveBySession = () => ({ id: 'work', defaultEnvironmentId: 'env' })
   const service = createReaderService(ctx, {}, { fetchPaper: async () => assert.fail('unexpected download'), ...options })
   const inherit = (overrides = {}, signal = allow) => service.dispatch({
     action: 'inherit_reader', sessionId: reader.id, targetSessionId: target.id,
@@ -184,10 +184,11 @@ test('handoff refuses other presets, different workspaces, started turns and exi
   await assert.rejects(inherit({ targetSessionId: reader.id }), { code: 'reader_conflict' })
   await assert.rejects(inherit({ ids: [fixture.id, fixture.id] }), { code: 'invalid_request' })
   await assert.rejects(inherit({ paperId: other.id }), { code: 'invalid_request' })
-  const list = ctx.workspaceRegistry.list
-  ctx.workspaceRegistry.list = () => [{ id: 'a', sessionIds: [reader.id] }, { id: 'b', sessionIds: [target.id] }]
+  const resolve = ctx.workspaceRegistry.resolveBySession
+  ctx.workspaceRegistry.resolveBySession = id => ({ id, defaultEnvironmentId: `env-${id}` })
+  ctx.workspaceRegistry.environments = { mainDirectory: () => process.cwd() } // Shared path, distinct workspaces.
   await assert.rejects(inherit(), { code: 'reader_conflict' })
-  ctx.workspaceRegistry.list = list
+  ctx.workspaceRegistry.resolveBySession = resolve
   boundary.lastTurn = 1
   await assert.rejects(inherit(), { code: 'reader_conflict' })
   boundary.lastTurn = 0; boundary.openTurnStartSeq = 1
@@ -202,7 +203,7 @@ test('handoff refuses other presets, different workspaces, started turns and exi
 
 test('ungrouped handoff requires matching nonempty session directories, even with no tabs', async () => {
   const { reader, target, state, ctx, inherit } = handoffHarness()
-  ctx.workspaceRegistry.list = () => []
+  ctx.workspaceRegistry.resolveBySession = () => undefined
   const empty = { ids: [], paperId: null, language: null }
   await assert.rejects(inherit(empty), { code: 'reader_conflict' })
   reader.session.header = { cwd: '/one' }; target.session.header = { cwd: '/two' }
@@ -211,6 +212,20 @@ test('ungrouped handoff requires matching nonempty session directories, even wit
   assert.deepEqual(await inherit(empty), { ok: true })
   state.snapshot(target.id, 1)
   assert.deepEqual(state.inspect(target.id, 1, { action: 'open_tabs' }), [])
+})
+
+test('ungrouped handoff follows Host directory moves and refuses stale header matches', async () => {
+  const { reader, target, ctx, inherit } = handoffHarness()
+  ctx.workspaceRegistry.resolveBySession = () => undefined
+  reader.session.header = { cwd: '/original' }
+  target.session.header = { cwd: '/original' }
+  const get = ctx.get
+  ctx.get = key => key === 'workingDirectory'
+    ? { get: session => session === reader.session ? '/moved' : session.header.cwd } : get(key)
+  const empty = { ids: [], paperId: null }
+  await assert.rejects(inherit(empty), { code: 'reader_conflict' })
+  target.session.header.cwd = '/moved'
+  assert.deepEqual(await inherit(empty), { ok: true })
 })
 
 test('reloading an evicted tab is atomic and rechecks the new chat after I/O', async () => {
@@ -303,13 +318,7 @@ test('original-view narration distinguishes model errors from TTS errors without
 })
 
 test('clearing translations stops stalled workspace jobs and regenerates without stale results', async t => {
-  const temp = await mkdtemp(path.join(process.cwd(), '.reader-clear-test-'))
-  t.after(() => rm(temp, { recursive: true, force: true }))
-  const dir = await realpath(temp)
-  const { ctx } = fakeHarness()
-  ctx.workspaceRegistry.list = () => [{ path: dir, sessionIds: ['reader'] }]
-  const originalGet = ctx.get
-  ctx.get = key => key === 'sandboxPolicy' ? { resolve: () => ({ workspaceRoot: dir, mode: 'workspace-write' }) } : originalGet(key)
+  const { ctx } = await cacheHarness(t)
   let started, finish, modelSignal, current = 'old translation', calls = 0
   const pending = new Promise(resolve => { started = resolve })
   const service = createReaderService(ctx, {}, {
@@ -391,6 +400,19 @@ test('preset tool pins paper state at admitted steps and rejects other sessions'
   await assert.rejects(tool.execute({}, { agent: ctx.agents.get('standard'), signal: allow }), /require an arXiv reader/)
 })
 
+test('paper tool enforces bounds outside the DSH 0.4 schema subset', async () => {
+  const { ctx, reader } = fakeHarness()
+  let tool
+  applyTools({ ...ctx, arxivReader: { state: new ReaderState() }, on() {}, effect: fn => fn(), tools: { register: value => { tool = value } } })
+  const query = args => tool.execute(args, { agent: reader, signal: allow })
+  assert.doesNotMatch(JSON.stringify(tool.parameters), /"(maxLength|minimum|maximum)":/)
+  await query({ offset: 100000, limit: 12, paperId: 'a'.repeat(200) })
+  for (const args of [{ offset: -1 }, { offset: 100001 }, { limit: 0 }, { limit: 13 }, { limit: 1.5 },
+    ...['paperId', 'sectionId', 'blockId'].map(key => ({ [key]: 'a'.repeat(201) }))]) {
+    await assert.rejects(query(args), /Invalid paper query/)
+  }
+})
+
 test('HTTP route requires authenticated owner and script-only requests and releases on unload', async () => {
   const { ctx } = fakeHarness()
   let route, service, dispose, unregistered = false
@@ -430,11 +452,48 @@ async function cacheHarness(t) {
   t.after(() => rm(temp, { recursive: true, force: true }))
   const dir = await realpath(temp)
   const { ctx, reader } = fakeHarness()
-  ctx.workspaceRegistry.list = () => [{ path: dir, sessionIds: ['reader'] }]
+  const workspace = { id: 'work', defaultEnvironmentId: 'env' }
+  ctx.workspaceRegistry.resolveBySession = id => id === reader.id ? workspace : undefined
+  ctx.workspaceRegistry.environments = { mainDirectory: id => id === 'env' ? dir : undefined }
+  const policy = { workspaceRoot: dir, mode: 'workspace-write' }
   const originalGet = ctx.get
-  ctx.get = key => key === 'sandboxPolicy' ? { resolve: () => ({ workspaceRoot: dir, mode: 'workspace-write' }) } : originalGet(key)
-  return { ctx, reader, dir }
+  ctx.get = key => key === 'sandboxPolicy' ? { resolve: () => policy } : originalGet(key)
+  return { ctx, reader, dir, policy }
 }
+
+test('0.4 cache tracks the main environment directory and requires a current write grant', async t => {
+  const { ctx, reader, dir, policy } = await cacheHarness(t)
+  const { dir: second } = await cacheHarness(t)
+  let root = dir
+  ctx.workspaceRegistry.environments.mainDirectory = id => {
+    if (id !== 'env' || !root) throw new Error('Missing environment')
+    return root
+  }
+  let calls = 0
+  const service = createReaderService(ctx, {}, { generate: async () => `translation ${++calls}` })
+  service.state.open(reader.id, fixture)
+  const request = action => service.dispatch({ action, sessionId: reader.id, paperId: fixture.id, blockId: 'p1' }, allow)
+  const text = async () => (await request('translate')).inlines[0].text
+  assert.equal(await text(), 'translation 1')
+  root = second
+  assert.equal((await request('translation_stats')).unavailable, true)
+  assert.equal(await text(), 'translation 2')
+  assert.deepEqual(await readdir(second), [])
+  policy.additionalWritableRoots = [second]
+  assert.equal(await text(), 'translation 3')
+  assert.equal(await text(), 'translation 3')
+  policy.mode = 'read-only'
+  assert.equal((await request('audio_stats')).unavailable, true)
+  assert.equal((await request('clear_translations')).persisted, false)
+  policy.mode = 'danger-full-access'
+  assert.equal(await text(), 'translation 3')
+  assert.equal((await request('clear_translations')).persisted, true)
+  root = dir
+  assert.equal(await text(), 'translation 1') // Clearing the new root left the old one untouched.
+  root = null
+  assert.equal((await request('translation_stats')).unavailable, true)
+  assert.equal(await text(), 'translation 4')
+})
 
 const languageLabel = (language) => {
   const name = new Intl.DisplayNames(['en'], { type: 'language', fallback: 'none' }).of(language)

@@ -24,11 +24,15 @@ function harness() {
   }
   vm.runInNewContext(source.replace('factory(require) {', '$& globalThis.helpers = { readerChats, loadTabs, request, originalImageUrl, imageLoadPlan, requestSpeech, speechError, sectionUnits, fingerprintOf };'), scope)
   const plugin = client.factory(() => ({ Component: class {} }))
-  const items = [{ workspaceId: 'wrong', sessionIds: [] }, { workspaceId: 'work', sessionIds: ['original'] }]
+  const items = [
+    { workspaceId: 'wrong', defaultEnvironmentId: 'env-1', path: '/test', sessionIds: [] },
+    { workspaceId: 'work', defaultEnvironmentId: 'env-2', path: '/test', sessionIds: ['original'] },
+  ]
   const session = { openState: 'open', blank: true }
   const ctx = {
     workspaces: { list: { getSnapshot: () => ({ phase: 'ready', items }) } },
     sessions: {
+      binding: id => id === 'original' ? { session: { workingDirectory: () => '/moved' } } : undefined,
       list: { getSnapshot: () => ({ byId: { original: { cwd: '/test' } } }) },
       async create(args) { log.push(plain(args)); return 'fresh' },
       async using(id, { source }, callback) {
@@ -71,13 +75,13 @@ test('new chat uses a fresh reader, prepares its first turn before navigation an
   assert.equal(chats.pendingFor('fresh'), null)
 })
 
-test('ungrouped chats keep the directory and handoff works when storage is disabled', async () => {
+test('ungrouped chats use the live working directory, not the original header, even without storage', async () => {
   const { items, scope, start, chats, log, view } = harness()
   items.length = 0
   delete scope.localStorage
   view.translated = false
   await start()
-  assert.deepEqual(log[0], { cwd: '/test', agentPreset: 'arxiv-reader' })
+  assert.deepEqual(log[0], { cwd: '/moved', agentPreset: 'arxiv-reader' })
   assert.equal(log[1].language, null)
   assert.equal(chats.pendingFor('fresh').view, view)
   assert.equal(log.at(-1), 'fresh')
@@ -127,7 +131,7 @@ test('speech reopens a forgotten Host tab once, restores the viewport, and only 
   const calls = []
   const service = createReaderService({
     agents: { get: id => id === agent.id ? agent : undefined }, agentPresets: { presetForSession: () => 'arxiv-reader' },
-    workspaceRegistry: { list: () => [] }, get: key => key === 'credentials' ? { resolve: async () => ({ value: 'mock' }) } : undefined,
+    workspaceRegistry: { resolveBySession: () => undefined }, get: key => key === 'credentials' ? { resolve: async () => ({ value: 'mock' }) } : undefined,
   }, {}, {
     fetchPaper: async id => { assert.equal(id, speechPaper.id); return speechPaper },
     generate: async (_ctx, { prompt }) => prompt.includes('"targetLanguage"') ? '译文' : 'Narrated.',

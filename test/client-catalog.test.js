@@ -14,7 +14,7 @@ function settingsCatalogReader(catalog) {
   const plugin = client.factory(() => ({ Component: class {}, createElement(_type, props) {
     if (props?.loadModelCatalog) loadCatalog = props.loadModelCatalog
   } }))
-  assert.ok(plugin.inject.includes('remote.models'))
+  assert.ok(plugin.inject.includes('remote:models'))
   plugin.apply({
     remote: { models: { catalog } }, locale: { bind: () => key => key }, effect() {},
     slots: {
@@ -25,7 +25,7 @@ function settingsCatalogReader(catalog) {
   return loadCatalog
 }
 
-test('settings loads and refreshes the DSH 0.3 model catalog without a session', async () => {
+test('settings loads and refreshes the DSH 0.4 model catalog without a session', async () => {
   for (const name of ['@deepseek-ai/dsh-api-remotes', '@deepseek-ai/dsh-api-settings-controller']) assert.ok(manifest.dsh.client.inject.includes(name))
   const groups = [{ id: 'provider', name: 'Provider', models: [{ id: 'vendor/one', name: 'One' }] }]
   let calls = 0

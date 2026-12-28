@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { isAbsolute } from 'node:path'
 import { promisify } from 'node:util'
 import { gzip, gunzip } from 'node:zlib'
 import { fetchPaperHtml, imageSource, normalizeArxivInput, parsePaperHtml } from './paper.js'
@@ -238,22 +239,35 @@ export function createReaderService(ctx, initial, options = {}) {
     return agent
   }
 
-  function workspaceOf(agent) {
-    return ctx.workspaceRegistry.list().find(ws => ws.sessionIds.includes(agent.id))
+  function workingDirectory(agent) {
+    return ctx.get('workingDirectory')?.get(agent.session) ?? agent.session.header?.cwd
+  }
+
+  // DSH 0.4 tracks membership by ID. Its default environment can change
+  // independently of the session's directory and its current write grants.
+  function writableRoot(agent) {
+    const workspace = ctx.workspaceRegistry.resolveBySession(agent.id)
+    if (!workspace?.defaultEnvironmentId) return undefined
+    const policy = ctx.get('sandboxPolicy')?.resolve({ session: agent.session })
+    if (!policy || policy.mode === 'read-only') return undefined
+    let root
+    try { root = ctx.workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId) }
+    catch { return undefined } // An unavailable environment must not prevent online reading.
+    if (typeof root !== 'string' || !isAbsolute(root)) return undefined
+    if (policy.mode === 'danger-full-access') return root
+    const normalize = p => process.platform === 'win32' ? p.replaceAll('/', '\\').toLowerCase() : p
+    const grants = [policy.workspaceRoot, ...(policy.additionalWritableRoots ?? [])]
+    if (policy.mode === 'workspace-write' && grants.some(p => typeof p === 'string' && normalize(p) === normalize(root))) return root
   }
 
   // Instances are shared per workspace and limit pair; the root prefix also
   // lets a clear reach every instance that may still hold this paper.
   const cacheKey = root => `${root}\0${config.audioCacheMiB}\0${config.translationCacheMiB}\0${config.translationCacheTtlDays}`
 
-  function cacheFor(agent, workspace = workspaceOf(agent)) {
-    const policy = ctx.get('sandboxPolicy')?.resolve({ session: agent.session })
-    if (!workspace || !policy || policy.mode === 'read-only') return undefined
-    // The built-in registry canonicalizes member workspace paths, and the
-    // sandbox may be narrower. Fail closed without matching boundaries.
-    const root = workspace.path
-    const normalize = p => process.platform === 'win32' ? p.replaceAll('/', '\\').toLowerCase() : p
-    if (policy.mode !== 'danger-full-access' && normalize(root) !== normalize(policy.workspaceRoot)) return undefined
+  const cacheFor = agent => cacheAt(writableRoot(agent))
+
+  function cacheAt(root) {
+    if (!root) return undefined
     const key = cacheKey(root)
     let cache = caches.get(key)
     if (!cache) {
@@ -387,10 +401,11 @@ export function createReaderService(ctx, initial, options = {}) {
     const target = session(input.targetSessionId)
     function checkHandoff() {
       signal.throwIfAborted()
-      const workspace = workspaceOf(source)
-      const cwd = source.session.header?.cwd
-      const sameLocation = workspace ? workspace.sessionIds.includes(target.id)
-        : !workspaceOf(target) && typeof cwd === 'string' && cwd.trim() !== '' && cwd === target.session.header?.cwd
+      const workspace = ctx.workspaceRegistry.resolveBySession(source.id)
+      const destination = ctx.workspaceRegistry.resolveBySession(target.id)
+      const cwd = workspace ? undefined : workingDirectory(source)
+      const sameLocation = workspace ? workspace.id === destination?.id
+        : !destination && typeof cwd === 'string' && cwd.trim() !== '' && cwd === workingDirectory(target)
       const boundary = ctx.agents.turnBoundaryOf(target.session)
       if (source.id === target.id || session(source.id) !== source || session(target.id) !== target || !sameLocation ||
           boundary.lastTurn !== 0 || boundary.openTurnStartSeq !== null || state.has(target.id)) {
@@ -527,17 +542,20 @@ export function createReaderService(ctx, initial, options = {}) {
   }
 
   async function scheduleTranslation(block, agent, paperId, language, signal, prefetch, force = false) {
-    const workspace = workspaceOf(agent)
-    const scope = workspace?.path ?? agent.session
-    for (const key of [scope, `${scope}\0${paperId}`, `${scope}\0*`]) {
-      const clearing = translationClears.get(key)
-      if (clearing) await clearing.catch(() => {})
+    let root = workspaceTranslationEnabled() ? writableRoot(agent) : undefined
+    while (root) {
+      const clearing = translationClears.get(`${root}\0${paperId}`) ?? translationClears.get(`${root}\0*`)
+      if (!clearing) break
+      await clearing.catch(() => {})
+      signal.throwIfAborted()
+      // A workspace edit or a permission change can land while clearing.
+      root = workspaceTranslationEnabled() ? writableRoot(agent) : undefined
     }
     signal.throwIfAborted()
     const controller = new AbortController()
     const admission = AbortSignal.any([signal, controller.signal])
-    const cache = workspaceTranslationEnabled() ? cacheFor(agent, workspace) : undefined
-    const job = { scope, session: agent.session, paperId, cacheKey: cache && cacheKey(workspace.path), controller }
+    const cache = cacheAt(root)
+    const job = { root, session: agent.session, paperId, cacheKey: cache && cacheKey(root), controller }
     translationJobs.add(job)
     try {
       return await modelQueue.run(() => translateBlock(block, agent, paperId, language, admission, cache, force), admission, prefetch)
@@ -548,23 +566,22 @@ export function createReaderService(ctx, initial, options = {}) {
   }
 
   async function clearTranslations(agent, paperId = null) {
-    const workspace = workspaceOf(agent)
-    const scope = workspace?.path ?? agent.session
-    const key = `${scope}\0${paperId ?? '*'}`
-    const cache = workspaceTranslationEnabled() ? cacheFor(agent, workspace) : undefined
+    const root = workspaceTranslationEnabled() ? writableRoot(agent) : undefined
+    const key = `${root}\0${paperId ?? '*'}`
+    const cache = cacheAt(root)
     const active = translationClears.get(key)
     if (cache && active) return active
     const reason = new ReaderError('translation_reset', 'This translation was canceled by a cache reset.', 409)
     for (const job of translationJobs) {
       if (paperId != null && job.paperId !== paperId) continue
-      if (job.session === agent.session || (cache && job.scope === scope)) job.controller.abort(reason)
+      if (job.session === agent.session || (cache && job.root === root)) job.controller.abort(reason)
     }
     if (!cache) return { removed: 0, persisted: false }
     const operation = (async () => {
       try {
         // A config change may leave an older cache instance alive. All
         // instances for the root share the same translation directory.
-        const copies = [...caches].filter(([id, item]) => item !== cache && id.startsWith(`${workspace.path}\0`)).map(([, item]) => item)
+        const copies = [...caches].filter(([id, item]) => item !== cache && id.startsWith(`${root}\0`)).map(([, item]) => item)
         let removed = 0
         for (const copy of [...copies, cache]) removed += await copy.clearTranslations(paperId == null ? undefined : { group: paperId })
         return { removed, persisted: true }
